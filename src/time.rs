@@ -1250,13 +1250,10 @@ fn format_local(buf: &mut Vec<u8>, fmt: &[u8], local: &Local) -> Option<()> {
             let field = buf[field_start..].to_vec();
             buf.truncate(field_start);
             let fill = if pad == b'0' && !no_pad { b'0' } else { b' ' };
-            if no_pad {
-                buf.extend_from_slice(&field);
-                buf.extend(std::iter::repeat_n(fill, width - field_len));
-            } else {
-                buf.extend(std::iter::repeat_n(fill, width - field_len));
-                buf.extend_from_slice(&field);
-            }
+            // `-` suppresses the default pad; an explicit width still pads
+            // on the left, as GNU `strftime` does for `%-10a`.
+            buf.extend(std::iter::repeat_n(fill, width - field_len));
+            buf.extend_from_slice(&field);
         }
         if buf.len() > 1_000_000 {
             return None;
@@ -1409,10 +1406,6 @@ pub fn mktime(cache: &mut TimeCache, spec: &[u8], utc: bool, tz: Option<&[u8]>) 
     // Normalise month into 1..12, carrying into the year, the way mktime
     // does.  Use i64 so a wrapped 32-bit month still works.
     let y = year + (month - 1).div_euclid(12);
-    // Month carry can push the year outside the 32-bit tm_year range.
-    if y < i32::MIN as i64 + 1900 || y - 1900 > i32::MAX as i64 {
-        return -1.0;
-    }
     let m = (month - 1).rem_euclid(12) + 1;
     // Day, hour, minute, second: convert to seconds from a civil start,
     // then add the leftover days.  `days_from_civil` wants month 1..12.
@@ -1420,6 +1413,12 @@ pub fn mktime(cache: &mut TimeCache, spec: &[u8], utc: bool, tz: Option<&[u8]>) 
     let mut secs = hour * 3600 + minute * 60 + second;
     days += secs.div_euclid(86400);
     secs = secs.rem_euclid(86400);
+    // Check the finished date, not the intermediate month carry: day 0
+    // after month 13 can land back inside the 32-bit year range.
+    let (final_year, _, _) = civil_from_days(days);
+    if final_year < i32::MIN as i64 + 1900 || final_year - 1900 > i32::MAX as i64 {
+        return -1.0;
+    }
     let local = days * 86400 + secs;
     let stamp = if utc {
         local

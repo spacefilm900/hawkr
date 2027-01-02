@@ -1422,19 +1422,45 @@ fn review_hostile_tz_and_datespec_do_not_crash() {
 }
 
 #[test]
+fn review_minus_width_text_pads_on_the_left() {
+    gawk_ok(
+        "BEGIN { print \"[\" strftime(\"%-10a\", 0, 1) \"]\" }",
+        "[       Thu]\n",
+    );
+}
+
+#[test]
+fn review_day_zero_after_month_carry_can_stay_in_range() {
+    gawk_ok(
+        "BEGIN { printf \"%d %d\\n\", mktime(\"2147485547 13 00 00 00 00\", 1), mktime(\"2147485547 13 01 00 00 00\", 1) }",
+        "67768036191590400 -1\n",
+    );
+}
+
+#[test]
 fn review_dev_zero_tz_does_not_hang() {
-    let start = std::time::Instant::now();
-    let (_o, e, rc) = both(
-        &["--gawk", "BEGIN { print strftime(\"%Z\", 0) }"],
-        b"",
-        &Env {
-            tz: Some("/dev/zero"),
-            ..Env::default()
-        },
-    );
-    assert!(
-        start.elapsed() < std::time::Duration::from_secs(5),
-        "TZ=/dev/zero hung"
-    );
-    assert_eq!(rc, 0, "{}", String::from_utf8_lossy(&e));
+    for walk in [false, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hawkr"));
+        cmd.env("LC_ALL", "C")
+            .env("TZ", "/dev/zero")
+            .env("HAWKR_VM", if walk { "0" } else { "1" })
+            .args(["--gawk", "BEGIN { print strftime(\"%Z\", 0) }"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().expect("hawkr runs");
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(status) = child.try_wait().expect("wait") {
+                assert!(status.success(), "TZ=/dev/zero failed");
+                break;
+            }
+            if start.elapsed() > std::time::Duration::from_secs(5) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("TZ=/dev/zero hung");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
 }

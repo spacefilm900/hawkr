@@ -1262,3 +1262,179 @@ fn without_gawk_procinfo_index_is_ordinary() {
         "x\n",
     );
 }
+
+// CodeRabbit findings: each case failed before the matching fix.
+
+#[test]
+fn review_shadowed_systime_getline_reads_the_parameter() {
+    stdout_ok(
+        &[
+            "--gawk",
+            "function f(systime) { getline systime; return systime }\nBEGIN { print f() }",
+        ],
+        b"7\n",
+        "7\n",
+    );
+}
+
+#[test]
+fn review_shadowed_name_with_space_before_paren_concatenates() {
+    gawk_ok(
+        "function f(systime) { return systime (2) }\nBEGIN { print f(3) }",
+        "32\n",
+    );
+}
+
+#[test]
+fn review_shadowed_name_in_delete_in_and_for() {
+    gawk_ok(
+        "function f(systime,    k) { systime[1] = 4; delete systime[1]; for (k in systime) return 0; return (1 in systime) }\nBEGIN { print f() }",
+        "0\n",
+    );
+}
+
+#[test]
+fn review_long_zone_abbreviation_is_not_truncated() {
+    stdout_ok_env(
+        &["--gawk", "BEGIN { print strftime(\"%Z\", 0) }"],
+        b"",
+        "ABCDEFGHIJKLMNOPQ\n",
+        &Env {
+            tz: Some("ABCDEFGHIJKLMNOPQ0"),
+            ..Env::default()
+        },
+    );
+}
+
+#[test]
+fn review_negative_century_uses_floor_division() {
+    gawk_ok("BEGIN { print strftime(\"%C\", -62198755200, 1) }", "-1\n");
+}
+
+#[test]
+fn review_zero_pad_puts_the_sign_first() {
+    gawk_ok(
+        "BEGIN { print \"[\" strftime(\"%010s\", -1, 1) \"]\" }",
+        "[00000000-1]\n",
+    );
+}
+
+#[test]
+fn review_width_applies_to_the_whole_conversion() {
+    gawk_ok(
+        "BEGIN { print \"[\" strftime(\"%10a\", 0, 1) \"][\" strftime(\"%4D\", 0, 1) \"]\" }",
+        "[       Thu][01/01/70]\n",
+    );
+}
+
+#[test]
+fn review_strftime_converts_the_format_before_later_arguments() {
+    gawk_ok(
+        "BEGIN { CONVFMT = \"%.6g\"; print strftime(1.234567, CONVFMT = \"%.2f\") }",
+        "1.23457\n",
+    );
+}
+
+#[test]
+fn review_explicit_standard_time_in_summer() {
+    stdout_ok_env(
+        &[
+            "--gawk",
+            "BEGIN { print mktime(\"2024 07 01 12 00 00 0\") }",
+        ],
+        b"",
+        "1719835200\n",
+        &Env {
+            tz: Some("AAA0BBB,M3.2.0,M11.1.0"),
+            ..Env::default()
+        },
+    );
+}
+
+#[test]
+fn review_repeated_hour_picks_the_earlier_timestamp() {
+    // Owner D13: the earlier occurrence, even when daylight saving is negative.
+    stdout_ok_env(
+        &[
+            "--gawk",
+            "BEGIN { print mktime(\"2024 10 27 01 30 00 -1\") }",
+        ],
+        b"",
+        "1729989000\n",
+        &Env {
+            tz: Some("IST-1GMT0,M10.5.0,M3.5.0/1"),
+            ..Env::default()
+        },
+    );
+}
+
+#[test]
+fn review_month_carry_past_the_year_limit_fails() {
+    gawk_ok(
+        "BEGIN { print mktime(\"2147485547 13 01 00 00 00\", 1) }",
+        "-1\n",
+    );
+}
+
+#[test]
+fn review_hostile_tz_and_datespec_do_not_crash() {
+    let cases = [
+        (
+            "AAA9223372036854775807",
+            "BEGIN { print strftime(\"%Z\", 0) }",
+        ),
+        (
+            "AAA0BBB,M3.9223372036854775807.0,M11.1.0",
+            "BEGIN { print strftime(\"%Z\", 1704112245) }",
+        ),
+        (
+            "AAA-1BBB,M3.2.0,M11.1.0",
+            "BEGIN { print \"[\" strftime(\"%Y\", 9223372036854775808) \"]\" }",
+        ),
+        (
+            "UTC",
+            "BEGIN { print mktime(\"999999999999999999999999999999999999999 1 1 0 0 0\", 1) }",
+        ),
+    ];
+    for (tz, prog) in cases {
+        let (o, e, rc) = both(
+            &["--gawk", prog],
+            b"",
+            &Env {
+                tz: Some(tz),
+                ..Env::default()
+            },
+        );
+        assert_ne!(
+            rc,
+            -1,
+            "crashed for TZ={tz}: {}",
+            String::from_utf8_lossy(&e)
+        );
+        assert!(
+            !String::from_utf8_lossy(&e).contains("internal error"),
+            "TZ={tz}: {}",
+            String::from_utf8_lossy(&e)
+        );
+        let _ = o;
+        assert!(rc == 0 || rc == 2, "TZ={tz} rc={rc}");
+    }
+}
+
+#[test]
+fn review_dev_zero_tz_does_not_hang() {
+    let start = std::time::Instant::now();
+    let (_o, e, rc) = both(
+        &["--gawk", "BEGIN { print strftime(\"%Z\", 0) }"],
+        b"",
+        &Env {
+            tz: Some("/dev/zero"),
+            ..Env::default()
+        },
+    );
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(5),
+        "TZ=/dev/zero hung"
+    );
+    assert_eq!(rc, 0, "{}", String::from_utf8_lossy(&e));
+}

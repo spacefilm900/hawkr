@@ -111,23 +111,16 @@ struct Local {
     wd: i64,
     yday: i64,
     off: i64,
-    /// Zone abbreviation, copied into a small stack buffer so a call
-    /// does not allocate just to remember `GMT` or `BST`.
-    abbr: [u8; 16],
-    abbr_len: u8,
+    /// Zone abbreviation.  Kept in full: a POSIX name can be longer than
+    /// the short names `GMT` and `BST`.
+    abbr: Vec<u8>,
     stamp: i64,
 }
 
 impl Local {
     fn abbr(&self) -> &[u8] {
-        &self.abbr[..self.abbr_len as usize]
+        &self.abbr
     }
-}
-
-fn copy_abbr(dst: &mut [u8; 16], src: &[u8]) -> u8 {
-    let n = src.len().min(16);
-    dst[..n].copy_from_slice(&src[..n]);
-    n as u8
 }
 
 /// Result of `strftime`.  `OutOfRange` is the gawk quirk: the stored
@@ -215,13 +208,31 @@ fn load_tz(
     if let Some(z) = cache.get(raw) {
         return z.clone();
     }
+    // Keep the map from growing without bound when a program invents a
+    // new TZ value on every record.  Repeated values still hit the cache.
+    if cache.len() >= 32 {
+        cache.clear();
+    }
     let zone = resolve_tz(raw);
     cache.insert(raw.to_vec(), zone.clone());
     zone
 }
 
+/// Read a zone file, refusing anything larger than a real TZif file.
+/// `/dev/zero` never ends, so an unbounded read would hang.
+fn read_zone_file(path: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let file = fs::File::open(bytes_to_path(path)).ok()?;
+    let mut data = Vec::new();
+    file.take(1 << 20).read_to_end(&mut data).ok()?;
+    if data.len() == 1 << 20 {
+        return None;
+    }
+    Some(data)
+}
+
 fn load_system_zone() -> Zone {
-    if let Ok(data) = fs::read("/etc/localtime")
+    if let Some(data) = read_zone_file(b"/etc/localtime")
         && let Some(z) = parse_tzif(&data)
     {
         return z;
@@ -233,7 +244,7 @@ fn resolve_tz(raw: &[u8]) -> Zone {
     // A leading colon means "this is a file name", as in TZ=:Europe/London.
     let name = raw.strip_prefix(b":").unwrap_or(raw);
     if name.starts_with(b"/") {
-        if let Ok(data) = fs::read(bytes_to_path(name))
+        if let Some(data) = read_zone_file(name)
             && let Some(z) = parse_tzif(&data)
         {
             return z;
@@ -243,7 +254,7 @@ fn resolve_tz(raw: &[u8]) -> Zone {
     // Try the system zoneinfo directory, then a POSIX TZ string.
     let mut path = b"/usr/share/zoneinfo/".to_vec();
     path.extend_from_slice(name);
-    if let Ok(data) = fs::read(bytes_to_path(&path))
+    if let Some(data) = read_zone_file(&path)
         && let Some(z) = parse_tzif(&data)
     {
         return z;
@@ -312,14 +323,29 @@ fn parse_tzif(d: &[u8]) -> Option<Zone> {
     let header = |o: usize| -> Option<[usize; 6]> {
         let mut c = [0usize; 6];
         for (k, slot) in c.iter_mut().enumerate() {
-            *slot = be32(d, o + 20 + 4 * k)? as usize;
+            // Counts are unsigned.  A negative `be32` would become a huge
+            // length and panic when the vector is allocated.
+            let n = be32(d, o + 20 + 4 * k)?;
+            if n < 0 {
+                return None;
+            }
+            *slot = n as usize;
         }
         Some(c)
     };
     let c1 = header(0)?;
     let (base, c, tsize) = if v2 {
         // Skip the version-1 block, then read the 64-bit header.
-        let skip = 44 + c1[3] * 5 + c1[4] * 6 + c1[5] + c1[2] * 8 + c1[1] + c1[0];
+        let skip = 44usize
+            .checked_add(c1[3].checked_mul(5)?)?
+            .checked_add(c1[4].checked_mul(6)?)?
+            .checked_add(c1[5])?
+            .checked_add(c1[2].checked_mul(8)?)?
+            .checked_add(c1[1])?
+            .checked_add(c1[0])?;
+        if skip > d.len() {
+            return None;
+        }
         (skip, header(skip)?, 8)
     } else {
         (0, c1, 4)
@@ -329,6 +355,10 @@ fn parse_tzif(d: &[u8]) -> Option<Zone> {
         return None;
     }
     let mut o = base + 44;
+    let trans_bytes = ntrans.checked_mul(tsize)?;
+    if o.checked_add(trans_bytes)? > d.len() {
+        return None;
+    }
     let mut trans = Vec::with_capacity(ntrans);
     for k in 0..ntrans {
         trans.push(if tsize == 8 {
@@ -344,7 +374,8 @@ fn parse_tzif(d: &[u8]) -> Option<Zone> {
     let tidx: Vec<usize> = (0..ntrans).map(|k| d[o + k] as usize).collect();
     o += ntrans;
     let tbase = o;
-    if tbase + ntype * 6 + nchar > d.len() {
+    let type_bytes = ntype.checked_mul(6)?.checked_add(nchar)?;
+    if tbase.checked_add(type_bytes)? > d.len() {
         return None;
     }
     let mut types = Vec::with_capacity(ntype);
@@ -426,6 +457,11 @@ fn parse_posix(s: &str) -> Option<Posix> {
                 break;
             }
             v[k] = std::str::from_utf8(&b[s..*i]).ok()?.parse().ok()?;
+            // A zone offset hour fits in a day; a transition time may be
+            // larger, but neither may overflow the later multiply.
+            if v[k] > 24 * 7 {
+                return None;
+            }
             k += 1;
             if *i < b.len() && b[*i] == b':' {
                 *i += 1;
@@ -436,7 +472,11 @@ fn parse_posix(s: &str) -> Option<Posix> {
         if *i == start {
             return None;
         }
-        Some(-sign * (v[0] * 3600 + v[1] * 60 + v[2]))
+        let secs = v[0]
+            .checked_mul(3600)?
+            .checked_add(v[1].checked_mul(60)?)?
+            .checked_add(v[2])?;
+        Some(-sign * secs)
     }
     fn rule(b: &[u8], i: &mut usize) -> Option<Rule> {
         if *i >= b.len() || b[*i] != b',' {
@@ -462,6 +502,9 @@ fn parse_posix(s: &str) -> Option<Posix> {
                     *i += 1;
                 }
             }
+            if !(1..=12).contains(&n[0]) || !(1..=5).contains(&n[1]) || !(0..=6).contains(&n[2]) {
+                return None;
+            }
             RuleDay::Mwd(n[0], n[1], n[2])
         } else if b[*i] == b'J' {
             *i += 1;
@@ -469,7 +512,11 @@ fn parse_posix(s: &str) -> Option<Posix> {
             while *i < b.len() && b[*i].is_ascii_digit() {
                 *i += 1;
             }
-            RuleDay::JulianNoLeap(std::str::from_utf8(&b[s..*i]).ok()?.parse().ok()?)
+            let n: i64 = std::str::from_utf8(&b[s..*i]).ok()?.parse().ok()?;
+            if !(1..=365).contains(&n) {
+                return None;
+            }
+            RuleDay::JulianNoLeap(n)
         } else {
             let s = *i;
             while *i < b.len() && b[*i].is_ascii_digit() {
@@ -478,7 +525,11 @@ fn parse_posix(s: &str) -> Option<Posix> {
             if *i == s {
                 return None;
             }
-            RuleDay::DayOfYear(std::str::from_utf8(&b[s..*i]).ok()?.parse().ok()?)
+            let n: i64 = std::str::from_utf8(&b[s..*i]).ok()?.parse().ok()?;
+            if !(0..=365).contains(&n) {
+                return None;
+            }
+            RuleDay::DayOfYear(n)
         };
         let mut time = 7200;
         if *i < b.len() && b[*i] == b'/' {
@@ -646,9 +697,10 @@ impl Zone {
         };
         // Year of the local standard time, so the rules land in the
         // right year near New Year.
-        let (year, _, _) = civil_from_days((t + p.std.off).div_euclid(86400));
-        let start_utc = rule_local(start, year) - p.std.off;
-        let end_utc = rule_local(end, year) - dst.off;
+        let local = t.checked_add(p.std.off).unwrap_or(t);
+        let (year, _, _) = civil_from_days(local.div_euclid(86400));
+        let start_utc = rule_local(start, year).saturating_sub(p.std.off);
+        let end_utc = rule_local(end, year).saturating_sub(dst.off);
         let in_dst = if start_utc < end_utc {
             t >= start_utc && t < end_utc
         } else {
@@ -702,10 +754,18 @@ impl Zone {
             if let Some(f) = fits.iter().find(|f| f.1) {
                 return Some(f.0);
             }
-        } else if isdst == 0
-            && let Some(f) = fits.iter().find(|f| !f.1)
-        {
-            return Some(f.0);
+            // Explicit daylight time: use that offset even if only the
+            // standard candidate round-trips, as glibc mktime does.
+            if let Some(c) = cands.iter().find(|c| c.dst) {
+                return Some(local - c.off);
+            }
+        } else if isdst == 0 {
+            if let Some(f) = fits.iter().find(|f| !f.1) {
+                return Some(f.0);
+            }
+            if let Some(c) = cands.iter().find(|c| !c.dst) {
+                return Some(local - c.off);
+            }
         }
         if fits.len() == 1 {
             return Some(fits[0].0);
@@ -715,34 +775,30 @@ impl Zone {
             // offset in force before the gap, which moves it forward.
             let earliest = cands.iter().map(|c| local - c.off).min()?;
             let i = self.trans.partition_point(|&x| x <= earliest);
-            let before = if self.trans.is_empty() {
-                self.state_at(earliest.saturating_sub(1)).off
-            } else if i == 0 {
+            // Use the state just before the gap, including a POSIX footer
+            // after the last stored transition.
+            let before = if i == 0 && !self.trans.is_empty() {
                 self.before.off
             } else {
-                self.states[i - 1].off
+                self.state_at(earliest.saturating_sub(1)).off
             };
             return Some(local - before);
         }
-        // Repeated hour, DST field negative: earlier occurrence is the
-        // daylight one (the larger offset, still in force first).
-        if let Some(f) = fits.iter().find(|f| f.1) {
-            return Some(f.0);
-        }
-        Some(fits[0].0)
+        // Repeated hour, DST field negative: the earlier occurrence
+        // (owner D13), which is the smaller timestamp.
+        fits.iter().map(|f| f.0).min()
     }
 }
 
 /// Convert a timestamp to broken-down UTC or local time.  `None` if the
 /// calendar cannot represent it (glibc `gmtime` / `localtime` fail).
 fn break_down(cache: &mut TimeCache, t: i64, utc: bool, tz: Option<&[u8]>) -> Option<Local> {
-    let mut abbr = [0u8; 16];
-    let (off, abbr_len) = if utc {
-        (0, copy_abbr(&mut abbr, b"GMT"))
+    let (off, abbr) = if utc {
+        (0, b"GMT".to_vec())
     } else {
         let z = cache.zone_for(tz);
         let s = z.state_at(t);
-        (s.off, copy_abbr(&mut abbr, &s.abbr))
+        (s.off, s.abbr.clone())
     };
     let l = t.checked_add(off)?;
     let days = l.div_euclid(86400);
@@ -766,7 +822,6 @@ fn break_down(cache: &mut TimeCache, t: i64, utc: bool, tz: Option<&[u8]>) -> Op
         yday,
         off,
         abbr,
-        abbr_len,
         stamp: t,
     })
 }
@@ -820,15 +875,27 @@ fn put_num(buf: &mut Vec<u8>, mut v: i64, width: usize, pad: u8, plus: bool) {
     }
     let sign = if neg || plus { 1 } else { 0 };
     let digits = n;
-    if width > digits + sign {
-        for _ in 0..(width - digits - sign) {
+    let pad_n = width.saturating_sub(digits + sign);
+    // Zero padding puts the sign first: `%010s` of -1 is `00000000-1`.
+    // Space padding keeps the sign next to the digits.
+    if pad == b'0' {
+        if neg {
+            buf.push(b'-');
+        } else if plus {
+            buf.push(b'+');
+        }
+        for _ in 0..pad_n {
+            buf.push(b'0');
+        }
+    } else {
+        for _ in 0..pad_n {
             buf.push(pad);
         }
-    }
-    if neg {
-        buf.push(b'-');
-    } else if plus {
-        buf.push(b'+');
+        if neg {
+            buf.push(b'-');
+        } else if plus {
+            buf.push(b'+');
+        }
     }
     for i in (0..n).rev() {
         buf.push(tmp[i]);
@@ -1041,6 +1108,7 @@ fn format_local(buf: &mut Vec<u8>, fmt: &[u8], local: &Local) -> Option<()> {
                 put_num(buf, v, w, p, false);
             }
         };
+        let field_start = buf.len();
         match conv {
             b'%' => buf.push(b'%'),
             b'n' => buf.push(b'\n'),
@@ -1049,7 +1117,7 @@ fn format_local(buf: &mut Vec<u8>, fmt: &[u8], local: &Local) -> Option<()> {
             b'A' => put_text(buf, WDAY_FULL[local.wd as usize], upper),
             b'b' | b'h' => put_text(buf, MON_ABBR[(local.m - 1) as usize], upper),
             b'B' => put_text(buf, MON_FULL[(local.m - 1) as usize], upper),
-            b'C' => emit_num(buf, y / 100, 2, true),
+            b'C' => emit_num(buf, y.div_euclid(100), 2, true),
             b'd' => emit_num(buf, local.d, 2, true),
             b'e' => emit_num(buf, local.d, 2, false),
             b'H' => emit_num(buf, local.hh, 2, true),
@@ -1100,11 +1168,11 @@ fn format_local(buf: &mut Vec<u8>, fmt: &[u8], local: &Local) -> Option<()> {
             b'Z' => put_text(buf, local.abbr(), upper),
             b's' => put_num(buf, local.stamp, 0, b'0', false),
             b'D' => {
-                emit_num(buf, local.m, 2, true);
+                put_num(buf, local.m, 2, b'0', false);
                 buf.push(b'/');
-                emit_num(buf, local.d, 2, true);
+                put_num(buf, local.d, 2, b'0', false);
                 buf.push(b'/');
-                emit_num(buf, y.rem_euclid(100), 2, true);
+                put_num(buf, y.rem_euclid(100), 2, b'0', false);
             }
             b'F' => {
                 // glibc prints year 0 as `0`, not `0000`.
@@ -1172,6 +1240,22 @@ fn format_local(buf: &mut Vec<u8>, fmt: &[u8], local: &Local) -> Option<()> {
             _ => {
                 // Unknown letter: copy from `%` through this byte.
                 buf.extend_from_slice(&fmt[start..i]);
+            }
+        }
+        // Width applies to the whole conversion, including text and
+        // composite fields such as `%D`.  A numeric conversion may already
+        // have padded itself to this width.
+        let field_len = buf.len() - field_start;
+        if width > field_len {
+            let field = buf[field_start..].to_vec();
+            buf.truncate(field_start);
+            let fill = if pad == b'0' && !no_pad { b'0' } else { b' ' };
+            if no_pad {
+                buf.extend_from_slice(&field);
+                buf.extend(std::iter::repeat_n(fill, width - field_len));
+            } else {
+                buf.extend(std::iter::repeat_n(fill, width - field_len));
+                buf.extend_from_slice(&field);
             }
         }
         if buf.len() > 1_000_000 {
@@ -1263,9 +1347,11 @@ fn scan_int(s: &[u8], i: &mut usize, long: bool) -> Option<i64> {
     let mut v: i128 = 0;
     let mut overflow = false;
     while *i < s.len() && s[*i].is_ascii_digit() {
-        v = v * 10 + (s[*i] - b'0') as i128;
-        if v > i64::MAX as i128 + 1 {
-            overflow = true;
+        if !overflow {
+            v = v * 10 + (s[*i] - b'0') as i128;
+            if v > i64::MAX as i128 + 1 {
+                overflow = true;
+            }
         }
         *i += 1;
     }
@@ -1323,6 +1409,10 @@ pub fn mktime(cache: &mut TimeCache, spec: &[u8], utc: bool, tz: Option<&[u8]>) 
     // Normalise month into 1..12, carrying into the year, the way mktime
     // does.  Use i64 so a wrapped 32-bit month still works.
     let y = year + (month - 1).div_euclid(12);
+    // Month carry can push the year outside the 32-bit tm_year range.
+    if y < i32::MIN as i64 + 1900 || y - 1900 > i32::MAX as i64 {
+        return -1.0;
+    }
     let m = (month - 1).rem_euclid(12) + 1;
     // Day, hour, minute, second: convert to seconds from a civil start,
     // then add the leftover days.  `days_from_civil` wants month 1..12.

@@ -708,8 +708,11 @@ impl<'a> Compiler<'a> {
                 if quirk {
                     for leaf in &leaves {
                         if let Expr::Call(Builtin::Strftime, args) = leaf {
-                            for a in args {
+                            for (i, a) in args.iter().enumerate() {
                                 self.expr(a)?;
+                                if i == 0 {
+                                    self.emit(Op::ToStr);
+                                }
                             }
                             self.emit(Op::Strftime {
                                 nargs: args.len() as u8,
@@ -1489,16 +1492,24 @@ impl<'a> Compiler<'a> {
                 self.emit(Op::Systime);
             }
             Builtin::Mktime => {
-                for a in args {
+                for (i, a) in args.iter().enumerate() {
                     self.expr(a)?;
+                    // Convert the datespec now, before a later argument can
+                    // change CONVFMT.  The tree walker converts left to right.
+                    if i == 0 {
+                        self.emit(Op::ToStr);
+                    }
                 }
                 self.emit(Op::Mktime {
                     has_utc: args.len() == 2,
                 });
             }
             Builtin::Strftime => {
-                for a in args {
+                for (i, a) in args.iter().enumerate() {
                     self.expr(a)?;
+                    if i == 0 {
+                        self.emit(Op::ToStr);
+                    }
                 }
                 self.emit(Op::Strftime {
                     nargs: args.len() as u8,

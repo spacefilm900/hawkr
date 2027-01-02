@@ -397,6 +397,21 @@ impl Parser {
         self.fn_params.iter().any(|p| p == name)
     }
 
+    /// A `--gawk` time name that a parameter is currently hiding.
+    fn shadowed_gawk_name(&self) -> Option<String> {
+        match self.tok() {
+            Tok::Builtin(b) if b.is_gawk_time() && self.param_hides(b.name()) => {
+                Some(b.name().to_string())
+            }
+            _ => None,
+        }
+    }
+
+    /// True when the token `ahead` places is a hidden gawk time name.
+    fn peek_shadowed_gawk(&self, ahead: usize) -> bool {
+        matches!(self.peek(ahead), Tok::Builtin(b) if b.is_gawk_time() && self.param_hides(b.name()))
+    }
+
     /// Span of the current token.
     fn span(&self) -> Span {
         let t = &self.tokens[self.pos];
@@ -604,6 +619,10 @@ impl Parser {
 
     /// Consume a NAME token, record the use, and return the name.
     fn expect_name_use(&mut self) -> Result<String, Error> {
+        if let Some(name) = self.shadowed_gawk_name() {
+            self.advance();
+            return Ok(name);
+        }
         let t = self.expect(&Tok::Name(String::new()))?;
         Ok(self.name_use(t))
     }
@@ -1122,16 +1141,14 @@ impl Parser {
         self.expect(&Tok::LParen)?;
         // `for (name in array)`, recognised by looking 4 tokens ahead, since
         // a C-style loop such as `for (i = 0; ...)` also starts with a name.
-        if matches!(self.peek(0), Tok::Name(_))
+        if (matches!(self.peek(0), Tok::Name(_)) || self.peek_shadowed_gawk(0))
             && self.peek(1) == &Tok::In
-            && matches!(self.peek(2), Tok::Name(_))
+            && (matches!(self.peek(2), Tok::Name(_)) || self.peek_shadowed_gawk(2))
             && self.peek(3) == &Tok::RParen
         {
-            let t = self.advance();
-            let var = self.name_use(t);
+            let var = self.expect_name_use()?;
             self.advance();
-            let t = self.advance();
-            let array = self.name_use(t);
+            let array = self.expect_name_use()?;
             self.expect(&Tok::RParen)?;
             let body = Box::new(self.parse_loop_body()?);
             return Ok(self.note_stmt(span, Stmt::ForIn { var, array, body }));
@@ -1726,10 +1743,15 @@ impl Parser {
 
     /// The optional variable after `getline` (None if there is none).
     fn parse_optional_lvalue(&mut self) -> Result<Option<Expr>, Error> {
-        if self.at_kind(&Tok::Name(String::new())) {
+        if self.at_kind(&Tok::Name(String::new())) || self.shadowed_gawk_name().is_some() {
             let span = self.span();
-            let t = self.advance();
-            let name = self.name_use(t);
+            let name = if let Some(name) = self.shadowed_gawk_name() {
+                self.advance();
+                name
+            } else {
+                let t = self.advance();
+                self.name_use(t)
+            };
             if self.accept(&Tok::LBracket) {
                 let subs = self.parse_expr_list_in_brackets()?;
                 return Ok(Some(self.note_expr(span, Expr::Index(name, subs))));
@@ -1848,9 +1870,14 @@ impl Parser {
                 // The parameter hides the builtin: `systime` is a variable,
                 // and `systime()` is a call of whatever the parameter holds.
                 let span = self.span();
+                let name_col = self.tokens[self.pos].column;
                 self.advance();
                 let name = b.name().to_string();
-                if self.at(&Tok::LParen) {
+                // `systime(...)` is a call; `systime (...)` is the parameter
+                // joined to a parenthesised value, as for any other name.
+                let adjacent =
+                    self.at(&Tok::LParen) && self.span().column == name_col + name.len() as u32;
+                if adjacent {
                     let args = self.parse_call_args(None)?;
                     self.calls.push((name.clone(), args.len(), span));
                     Ok(self.note_expr(span, Expr::UserCall(name, args)))

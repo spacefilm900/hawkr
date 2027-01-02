@@ -275,6 +275,18 @@ pub enum Op {
     Fflush {
         has_name: bool,
     },
+    Systime,
+    Mktime {
+        has_utc: bool,
+    },
+    Strftime {
+        nargs: u8,
+        concat: bool,
+    },
+    /// Join `n` strings already on the stack, applying the gawk
+    /// out-of-range `strftime` quirk.  Each value is preceded by a
+    /// number: 1 if that value is a failed `strftime` format, else 0.
+    ConcatChain(u8),
     /// Dynamic or literal pattern already compiled to a regex value on the stack
     /// is not used; the regex source string is on the stack.
     SubDyn {

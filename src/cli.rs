@@ -24,6 +24,12 @@ const USAGE: &str = "usage: hawkr [-F fs][-v var=value][-f progfile | 'prog'][fi
 /// Fuller text for `hawkr --help` and `hawkr -h`.  Errors still print the
 /// one-line `USAGE` above, unchanged.  `-h` is not a POSIX awk option;
 /// hawkr already treated it as help, the same as `--help`.
+///
+/// TODO(owner-wording): add `--gawk` to the usage lines and an Options
+/// entry saying that it turns on some of gawk's extra features, starting
+/// with `systime()`, `strftime()` and `mktime()`, and that without it
+/// these names are ordinary names.  Existing tests pin the current usage
+/// line, so that text waits for the owner's wording and approval.
 const HELP: &str = "\
 hawkr: Haviland Awk, a POSIX AWK interpreter
 
@@ -145,6 +151,12 @@ fn parse_args(args: &[Vec<u8>]) -> Result<Parsed, Option<String>> {
         }
         if arg == b"--unbuffered" {
             config.unbuffered = true;
+            i += 1;
+            continue;
+        }
+        if arg == b"--gawk" {
+            // `--gawk` twice is the same as once, like `--csv`.
+            config.gawk = true;
             i += 1;
             continue;
         }
@@ -413,7 +425,11 @@ fn on_big_stack<F: FnOnce(usize) -> i32 + Send + 'static>(job: F) -> i32 {
 /// or error on standard error, and return the exit status.
 fn run(parsed: Parsed) -> i32 {
     let stack_size = parsed.config.stack_size;
-    let program = match crate::parser::parse_units_located(&parsed.units, stack_size) {
+    let program = match crate::parser::parse_units_located_gawk(
+        &parsed.units,
+        stack_size,
+        parsed.config.gawk,
+    ) {
         Ok(program) => program,
         Err(located) => {
             report_bytes(&crate::diagnostic::render_located(
@@ -548,7 +564,8 @@ fn dump_bytecode(args: &[Vec<u8>]) -> i32 {
         }
     };
     on_big_stack(move |stack_size| {
-        match crate::parser::parse_units_located(&parsed.units, stack_size) {
+        match crate::parser::parse_units_located_gawk(&parsed.units, stack_size, parsed.config.gawk)
+        {
             Ok(program) => match crate::vm::compile_program(&program) {
                 Ok(compiled) => {
                     let listing = crate::vm::dump_compiled(&compiled);
@@ -602,7 +619,8 @@ fn dump_ast(args: &[Vec<u8>]) -> i32 {
     };
     // The parser recurses too, so it also gets the big stack.
     on_big_stack(move |stack_size| {
-        match crate::parser::parse_units_located(&parsed.units, stack_size) {
+        match crate::parser::parse_units_located_gawk(&parsed.units, stack_size, parsed.config.gawk)
+        {
             Ok(program) => {
                 let text = format!("{}\n", crate::ast::dump_program(&program));
                 match write_stdout(text.as_bytes()) {

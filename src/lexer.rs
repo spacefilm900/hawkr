@@ -113,6 +113,12 @@ pub enum Builtin {
     System,
     Close,
     Fflush,
+    /// `--gawk`: seconds since the epoch.
+    Systime,
+    /// `--gawk`: datespec to timestamp.
+    Mktime,
+    /// `--gawk`: timestamp to text.
+    Strftime,
 }
 
 impl Builtin {
@@ -124,7 +130,9 @@ impl Builtin {
         use Builtin::*;
         match self {
             Length | Srand | Fflush => (0, 1),
-            Rand => (0, 0),
+            Rand | Systime => (0, 0),
+            Mktime => (1, 2),
+            Strftime => (0, 3),
             Substr | Split | Sub | Gsub => (2, 3),
             Index | Match | Atan2 => (2, 2),
             Sprintf => (1, usize::MAX),
@@ -158,6 +166,9 @@ impl Builtin {
             System => "system",
             Close => "close",
             Fflush => "fflush",
+            Systime => "systime",
+            Mktime => "mktime",
+            Strftime => "strftime",
         }
     }
 
@@ -187,12 +198,36 @@ impl Builtin {
             System => "system(\"date\")",
             Close => "close(\"file\")",
             Fflush => "fflush()",
+            Systime => "systime()",
+            Mktime => "mktime(\"1970 1 1 0 0 0\")",
+            Strftime => "strftime(\"%Y\")",
         }
     }
 
-    /// The builtin called `name`, if there is one.
+    /// True for the three `--gawk` time functions, which a parameter may
+    /// still be named after (gawk allows that; POSIX builtins it does not).
+    pub fn is_gawk_time(self) -> bool {
+        matches!(self, Builtin::Systime | Builtin::Mktime | Builtin::Strftime)
+    }
+
+    /// The builtin called `name`, if there is one.  POSIX names only;
+    /// `--gawk` names are recognised by [`from_name_gawk`].
     pub fn from_name(name: &str) -> Option<Builtin> {
+        Self::from_name_gawk(name, false)
+    }
+
+    /// Like [`from_name`], and with `gawk` true also `systime`, `mktime`
+    /// and `strftime`.
+    pub fn from_name_gawk(name: &str, gawk: bool) -> Option<Builtin> {
         use Builtin::*;
+        if gawk {
+            match name {
+                "systime" => return Some(Systime),
+                "mktime" => return Some(Mktime),
+                "strftime" => return Some(Strftime),
+                _ => {}
+            }
+        }
         Some(match name {
             "length" => Length,
             "substr" => Substr,
@@ -446,6 +481,12 @@ pub type LexerFailure = (Error, crate::source::Span, Option<Vec<u8>>);
 
 /// Like `tokenize_located`, and on an unexpected byte also the raw message.
 pub fn tokenize_located_raw(src: &[u8]) -> Result<Vec<Token>, LexerFailure> {
+    tokenize_located_raw_gawk(src, false)
+}
+
+/// Like [`tokenize_located_raw`], recognising the `--gawk` time functions
+/// when `gawk` is true.
+pub fn tokenize_located_raw_gawk(src: &[u8], gawk: bool) -> Result<Vec<Token>, LexerFailure> {
     let mut lx = Lexer {
         src,
         pos: 0,
@@ -456,6 +497,7 @@ pub fn tokenize_located_raw(src: &[u8]) -> Result<Vec<Token>, LexerFailure> {
         tokens: Vec::new(),
         error_span: None,
         error_bytes: None,
+        gawk,
     };
     match lx.run() {
         Ok(()) => Ok(lx.tokens),
@@ -593,6 +635,8 @@ struct Lexer<'a> {
     /// Raw bytes of an unexpected-character message, so an invalid byte
     /// such as 0xff is not replaced with U+FFFD.
     error_bytes: Option<Vec<u8>>,
+    /// `--gawk`: treat `systime`, `mktime` and `strftime` as builtins.
+    gawk: bool,
 }
 
 // `impl` blocks hold the methods of a type.  `&mut self` means the method
@@ -930,7 +974,7 @@ impl Lexer<'_> {
         let word = String::from_utf8(self.src[start..self.pos].to_vec()).expect("ASCII");
         let tok = if let Some(k) = keyword(&word) {
             k
-        } else if let Some(b) = Builtin::from_name(&word) {
+        } else if let Some(b) = Builtin::from_name_gawk(&word, self.gawk) {
             Tok::Builtin(b)
         } else if self.at(self.pos) == Some(b'(') {
             // AWK tells `f(x)` (a call: no space allowed) from `f (x)`

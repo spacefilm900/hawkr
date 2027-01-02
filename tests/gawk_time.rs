@@ -1518,6 +1518,18 @@ fn mktime_london_1941_explicit_standard_time_matches_gawk() {
 }
 
 #[test]
+fn mktime_kathmandu_gap_explicit_dst_matches_gawk() {
+    // Asia/Kathmandu jumped from +0530 to +0545 at 1986-01-01 00:00.
+    // Neither side is daylight time.  First-call gawk/glibc:
+    // DST -1 and 1 give 504901200; DST 0 fails and returns -1.
+    gawk_ok_tz(
+        "Asia/Kathmandu",
+        "BEGIN { print mktime(\"1986 1 1 0 5 0 -1\"), mktime(\"1986 1 1 0 5 0 0\"), mktime(\"1986 1 1 0 5 0 1\") }",
+        "504901200 -1 504901200\n",
+    );
+}
+
+#[test]
 fn review_dev_zero_tz_does_not_hang() {
     for walk in [false, true] {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_hawkr"));

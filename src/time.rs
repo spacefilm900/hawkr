@@ -792,47 +792,73 @@ impl Zone {
             }
         }
         let fits: &[(i64, bool)] = if use_heap { &heap } else { &stack[..nf] };
+        if fits.is_empty() {
+            // No offset round-trips: the wall time is in a gap.
+            return self.glibc_gap(local, isdst);
+        }
         if isdst >= 0 {
             let want_dst = isdst > 0;
             if let Some(f) = fits.iter().find(|f| f.1 == want_dst) {
                 return Some(f.0);
             }
-            // No round-trip with the requested flag.  glibc then looks
-            // for a neighbouring time that does have that flag and
-            // applies that neighbour's offset.  The first non-DST entry
-            // in the zone table is the wrong choice: for Europe/London
-            // that entry is LMT, which had already ended in 1847.
-            let start = if let Some(f) = fits.first() {
-                f.0
-            } else {
-                self.gap_timestamp(local, cands)?
-            };
-            return self.offset_near(local, start, want_dst);
+            // A wall-clock fit exists, but with the other DST flag.
+            // glibc then looks for a neighbouring time that has the
+            // requested flag and applies that neighbour's offset.
+            // The first matching flag in the zone table is the wrong
+            // choice: for Europe/London the first non-DST entry is LMT.
+            return self.offset_near(local, fits[0].0, want_dst);
         }
         if fits.len() == 1 {
             return Some(fits[0].0);
-        }
-        if fits.is_empty() {
-            return self.gap_timestamp(local, cands);
         }
         // Repeated hour, DST field negative: the earlier occurrence
         // (owner D13), which is the smaller timestamp.
         fits.iter().map(|f| f.0).min()
     }
 
-    /// Gap (clocks jumped forward): glibc reads the time with the
-    /// offset in force before the gap, which moves it forward.
-    fn gap_timestamp(&self, local: i64, cands: &[(i64, bool)]) -> Option<i64> {
-        let earliest = cands.iter().map(|&(off, _)| local - off).min()?;
-        let i = self.trans.partition_point(|&x| x <= earliest);
-        // Use the state just before the gap, including a POSIX footer
-        // after the last stored transition.
-        let before = if i == 0 && !self.trans.is_empty() {
-            self.before.off
-        } else {
-            self.state_at(earliest.saturating_sub(1)).off
-        };
-        Some(local - before)
+    /// Resolve a wall time that no offset can represent, the way glibc
+    /// `mktime` does on a fresh call (offset guess 0).
+    ///
+    /// The probe oscillates between the two sides of the gap.  glibc
+    /// then keeps a side whose daylight flag differs from an explicit
+    /// request.  If both sides already match a request for standard
+    /// time, the probes run out and `mktime` fails.  That is why
+    /// `Asia/Kathmandu` `1986 1 1 0 5 0 0` returns -1: the 1986 jump
+    /// from +0530 to +0545 is a gap, and neither side is daylight time.
+    fn glibc_gap(&self, local: i64, isdst: i32) -> Option<i64> {
+        let mut t = local;
+        let mut t1 = local;
+        let mut t2 = local;
+        let mut dst2 = false;
+        let mut remaining = 6;
+        loop {
+            let s = self.state_at(t);
+            let wall = t.checked_add(s.off)?;
+            let dt = local.checked_sub(wall)?;
+            if dt == 0 {
+                return Some(t);
+            }
+            let cur_dst = s.dst;
+            if t == t1 && t != t2 {
+                let accept = if isdst < 0 {
+                    // Prefer a daylight side when only one side is DST.
+                    !dst2 || cur_dst
+                } else {
+                    (isdst > 0) != cur_dst
+                };
+                if accept {
+                    return Some(t);
+                }
+            }
+            remaining -= 1;
+            if remaining == 0 {
+                return None;
+            }
+            t1 = t2;
+            t2 = t;
+            t = t.checked_add(dt)?;
+            dst2 = cur_dst;
+        }
     }
 
     /// Apply an offset whose daylight flag matches `want_dst`, taken

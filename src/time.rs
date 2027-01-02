@@ -97,6 +97,10 @@ struct Zone {
     posix: Option<Posix>,
     /// Used when the file has no transitions and no POSIX footer.
     fixed: State,
+    /// Distinct `(offset, daylight)` pairs, collected once when the zone
+    /// is loaded.  `mktime` tries each pair; it must not walk the whole
+    /// transition list on every call.
+    cands: Vec<(i64, bool)>,
 }
 
 /// Broken-down local time, as `strftime` needs it.
@@ -159,12 +163,18 @@ impl TimeCache {
     /// Look up the zone for this TZ value, loading files only when the
     /// value has changed since the last call.
     fn zone_for(&mut self, tz: Option<&[u8]>) -> &Zone {
-        let want = tz.map(|t| t.to_vec());
-        if self.key.as_ref() == Some(&want) {
+        // Compare against the stored key without allocating a new Vec on
+        // every call.  The owned copy is made only when TZ has changed.
+        let same = match (&self.key, tz) {
+            (Some(None), None) => true,
+            (Some(Some(prev)), Some(now)) => prev.as_slice() == now,
+            _ => false,
+        };
+        if same {
             return &self.zone;
         }
         self.zone = load_tz(tz, &mut self.zones, &mut self.system);
-        self.key = Some(want);
+        self.key = Some(tz.map(|t| t.to_vec()));
         &self.zone
     }
 }
@@ -182,13 +192,43 @@ fn utc_zone(abbr: &[u8]) -> Zone {
         dst: false,
         abbr: abbr.to_vec(),
     };
-    Zone {
+    finish_zone(Zone {
         trans: Vec::new(),
         states: Vec::new(),
         before: st.clone(),
         posix: None,
         fixed: st,
+        cands: Vec::new(),
+    })
+}
+
+/// Collect the distinct offsets `mktime` must try.  Order matches the
+/// old per-call scan: before, fixed, each transition, then the POSIX
+/// footer.  Explicit DST 0/1 uses the first matching candidate.
+fn collect_cands(z: &Zone) -> Vec<(i64, bool)> {
+    let mut v: Vec<(i64, bool)> = Vec::new();
+    let mut add = |s: &State| {
+        if !v.iter().any(|&(off, dst)| off == s.off && dst == s.dst) {
+            v.push((s.off, s.dst));
+        }
+    };
+    add(&z.before);
+    add(&z.fixed);
+    for s in &z.states {
+        add(s);
     }
+    if let Some(p) = &z.posix {
+        add(&p.std);
+        if let Some((d, _, _)) = &p.dst {
+            add(d);
+        }
+    }
+    v
+}
+
+fn finish_zone(mut z: Zone) -> Zone {
+    z.cands = collect_cands(&z);
+    z
 }
 
 fn load_tz(
@@ -284,13 +324,14 @@ fn invalid_zone(name: &[u8]) -> Zone {
 
 fn posix_zone(p: Posix) -> Zone {
     let fixed = p.std.clone();
-    Zone {
+    finish_zone(Zone {
         trans: Vec::new(),
         states: Vec::new(),
         before: p.std.clone(),
         posix: Some(p),
         fixed,
-    }
+        cands: Vec::new(),
+    })
 }
 
 fn be32(d: &[u8], o: usize) -> Option<i64> {
@@ -403,13 +444,14 @@ fn parse_tzif(d: &[u8]) -> Option<Zone> {
     // Before the first transition: the first non-DST type, else type 0.
     let before = types.iter().find(|t| !t.dst).unwrap_or(&types[0]).clone();
     let fixed = types[0].clone();
-    Some(Zone {
+    Some(finish_zone(Zone {
         trans,
         states,
         before,
         posix,
         fixed,
-    })
+        cands: Vec::new(),
+    }))
 }
 
 /// Parse a POSIX TZ string such as `GMT0BST,M3.5.0/1,M10.5.0` or `UTC0`.
@@ -709,28 +751,6 @@ impl Zone {
         if in_dst { dst } else { &p.std }
     }
 
-    /// Distinct (offset, dst) pairs, for converting local time back to UTC.
-    fn candidates(&self) -> Vec<State> {
-        let mut v: Vec<State> = Vec::new();
-        let mut add = |s: &State| {
-            if !v.iter().any(|x| x.off == s.off && x.dst == s.dst) {
-                v.push(s.clone());
-            }
-        };
-        add(&self.before);
-        add(&self.fixed);
-        for s in &self.states {
-            add(s);
-        }
-        if let Some(p) = &self.posix {
-            add(&p.std);
-            if let Some((d, _, _)) = &p.dst {
-                add(d);
-            }
-        }
-        v
-    }
-
     /// Local wall time to UTC, like C `mktime`.
     ///
     /// `local` is the wall-clock time counted as if it were UTC.
@@ -741,30 +761,52 @@ impl Zone {
     /// pick the earlier occurrence (daylight time), with no dependence
     /// on a previous call.
     fn mktime_local(&self, local: i64, isdst: i32) -> Option<i64> {
-        let cands = self.candidates();
-        let mut fits: Vec<(i64, bool)> = Vec::new();
-        for c in &cands {
-            let t = local.checked_sub(c.off)?;
+        let cands = &self.cands;
+        // Fits live on the stack.  A zone has only a handful of distinct
+        // offsets; 16 is more than any real TZif type count we have seen.
+        // A larger file still works: the heap vector is the fallback.
+        let mut stack = [(0i64, false); 16];
+        let mut heap: Vec<(i64, bool)> = Vec::new();
+        let use_heap = cands.len() > stack.len();
+        if use_heap {
+            heap.reserve(cands.len());
+        }
+        let mut nf = 0usize;
+        for &(off, dst) in cands {
+            let t = local.checked_sub(off)?;
             let s = self.state_at(t);
-            if s.off == c.off && s.dst == c.dst && !fits.iter().any(|f| f.0 == t) {
-                fits.push((t, c.dst));
+            if s.off == off && s.dst == dst {
+                let seen = if use_heap {
+                    heap.iter().any(|f| f.0 == t)
+                } else {
+                    stack[..nf].iter().any(|f| f.0 == t)
+                };
+                if !seen {
+                    if use_heap {
+                        heap.push((t, dst));
+                    } else {
+                        stack[nf] = (t, dst);
+                    }
+                    nf += 1;
+                }
             }
         }
+        let fits: &[(i64, bool)] = if use_heap { &heap } else { &stack[..nf] };
         if isdst > 0 {
             if let Some(f) = fits.iter().find(|f| f.1) {
                 return Some(f.0);
             }
             // Explicit daylight time: use that offset even if only the
             // standard candidate round-trips, as glibc mktime does.
-            if let Some(c) = cands.iter().find(|c| c.dst) {
-                return Some(local - c.off);
+            if let Some(&(off, _)) = cands.iter().find(|c| c.1) {
+                return Some(local - off);
             }
         } else if isdst == 0 {
             if let Some(f) = fits.iter().find(|f| !f.1) {
                 return Some(f.0);
             }
-            if let Some(c) = cands.iter().find(|c| !c.dst) {
-                return Some(local - c.off);
+            if let Some(&(off, _)) = cands.iter().find(|c| !c.1) {
+                return Some(local - off);
             }
         }
         if fits.len() == 1 {
@@ -773,7 +815,7 @@ impl Zone {
         if fits.is_empty() {
             // Gap (clocks jumped forward): glibc reads the time with the
             // offset in force before the gap, which moves it forward.
-            let earliest = cands.iter().map(|c| local - c.off).min()?;
+            let earliest = cands.iter().map(|&(off, _)| local - off).min()?;
             let i = self.trans.partition_point(|&x| x <= earliest);
             // Use the state just before the gap, including a POSIX footer
             // after the last stored transition.

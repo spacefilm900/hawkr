@@ -1438,6 +1438,31 @@ fn review_day_zero_after_month_carry_can_stay_in_range() {
 }
 
 #[test]
+fn mktime_london_historical_double_summer_and_wartime_standard() {
+    // Europe/London has more than the modern GMT/BST pair: 1941 used
+    // double summer time (+02, BDST) and 1942 winter stayed on BST
+    // (+01, not daylight).  mktime must still try those offsets after
+    // the candidate list is built once at zone load.
+    gawk_ok_tz(
+        "Europe/London",
+        "BEGIN { print mktime(\"1941 7 1 12 0 0\"), strftime(\"%F %T %z %Z\", mktime(\"1941 7 1 12 0 0\")); print mktime(\"1942 1 1 12 0 0\"), strftime(\"%F %T %z %Z\", mktime(\"1942 1 1 12 0 0\")); for (d = -1; d <= 1; d++) { t = mktime(sprintf(\"1941 7 1 12 0 0 %d\", d)); print d, t, strftime(\"%F %T %z %Z\", t) } }",
+        "-899474400 1941-07-01 12:00:00 +0200 BDST\n-883573200 1942-01-01 12:00:00 +0100 BST\n-1 -899474400 1941-07-01 12:00:00 +0200 BDST\n0 -899467125 1941-07-01 14:01:15 +0200 BDST\n1 -899474400 1941-07-01 12:00:00 +0200 BDST\n",
+    );
+}
+
+#[test]
+fn mktime_london_posix_footer_after_the_last_transition() {
+    // The London TZif table ends in 2037.  Later dates use the footer
+    // rule GMT0BST,M3.5.0/1,M10.5.0.  Cover a summer date, a winter
+    // date, the spring gap, and the repeated hour with DST -1/0/1.
+    gawk_ok_tz(
+        "Europe/London",
+        "BEGIN {\n  print mktime(\"2040 7 1 12 0 0\"), strftime(\"%F %T %z %Z\", mktime(\"2040 7 1 12 0 0\"))\n  print mktime(\"2040 1 1 12 0 0\"), strftime(\"%F %T %z %Z\", mktime(\"2040 1 1 12 0 0\"))\n  for (h = 0; h <= 2; h++) { t = mktime(sprintf(\"2040 3 25 %d 30 0\", h)); print h, t, strftime(\"%F %T %z %Z\", t) }\n  for (d = -1; d <= 1; d++) { t = mktime(sprintf(\"2040 10 28 1 30 0 %d\", d)); print d, t, strftime(\"%F %T %z %Z\", t) }\n}",
+        "2224753200 2040-07-01 12:00:00 +0100 BST\n2209032000 2040-01-01 12:00:00 +0000 GMT\n0 2216248200 2040-03-25 00:30:00 +0000 GMT\n1 2216251800 2040-03-25 02:30:00 +0100 BST\n2 2216251800 2040-03-25 02:30:00 +0100 BST\n-1 2234997000 2040-10-28 01:30:00 +0100 BST\n0 2235000600 2040-10-28 01:30:00 +0000 GMT\n1 2234997000 2040-10-28 01:30:00 +0100 BST\n",
+    );
+}
+
+#[test]
 fn review_dev_zero_tz_does_not_hang() {
     for walk in [false, true] {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_hawkr"));

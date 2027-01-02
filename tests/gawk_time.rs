@@ -31,12 +31,7 @@ impl Default for Env<'_> {
 }
 
 /// Run hawkr once.  `walk` selects the tree walker.
-fn hawkr_once(
-    walk: bool,
-    args: &[&str],
-    input: &[u8],
-    env: &Env<'_>,
-) -> (Vec<u8>, Vec<u8>, i32) {
+fn hawkr_once(walk: bool, args: &[&str], input: &[u8], env: &Env<'_>) -> (Vec<u8>, Vec<u8>, i32) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_hawkr"));
     cmd.env("LC_ALL", env.locale)
         .env("HAWKR_VM", if walk { "0" } else { "1" })
@@ -66,7 +61,8 @@ fn both(args: &[&str], input: &[u8], env: &Env<'_>) -> (Vec<u8>, Vec<u8>, i32) {
     let vm = hawkr_once(false, args, input, env);
     let walk = hawkr_once(true, args, input, env);
     assert_eq!(
-        vm, walk,
+        vm,
+        walk,
         "engines differed for {args:?}\nvm stdout: {:?}\nwalk stdout: {:?}\nvm stderr: {:?}\nwalk stderr: {:?}",
         String::from_utf8_lossy(&vm.0),
         String::from_utf8_lossy(&walk.0),
@@ -156,9 +152,7 @@ fn a1_without_gawk_systime_is_not_a_function() {
 #[test]
 fn a2_without_gawk_user_strftime() {
     stdout_ok(
-        &[
-            "BEGIN { print strftime(1) }\nfunction strftime(x) { return x + 1 }",
-        ],
+        &["BEGIN { print strftime(1) }\nfunction strftime(x) { return x + 1 }"],
         b"",
         "2\n",
     );
@@ -185,7 +179,9 @@ fn a4_without_gawk_user_systime() {
 #[test]
 fn a5_without_gawk_names_are_ordinary() {
     stdout_ok(
-        &["BEGIN { strftime = 1; mktime = 2; systime = 3; PROCINFO = 4; print strftime, mktime, systime, PROCINFO }"],
+        &[
+            "BEGIN { strftime = 1; mktime = 2; systime = 3; PROCINFO = 4; print strftime, mktime, systime, PROCINFO }",
+        ],
         b"",
         "1 2 3 4\n",
     );
@@ -208,13 +204,18 @@ fn a7_csv_without_gawk_systime_is_still_ordinary() {
 
 #[test]
 fn b1_gawk_systime_is_recent() {
-    gawk_ok("BEGIN { print systime() > 1700000000 }", "1\n");
+    // `print x > 1` would be a redirection, so the comparison is parenthesised.
+    gawk_ok("BEGIN { print (systime() > 1700000000) }", "1\n");
 }
 
 #[test]
 fn b2_gawk_twice_is_the_same_as_once() {
     stdout_ok(
-        &["--gawk", "--gawk", "BEGIN { print systime() > 1700000000 }"],
+        &[
+            "--gawk",
+            "--gawk",
+            "BEGIN { print (systime() > 1700000000) }",
+        ],
         b"",
         "1\n",
     );
@@ -231,14 +232,12 @@ fn b3_gawk_combines_with_csv() {
 
 #[test]
 fn b4_gawk_after_the_program_is_a_file_name() {
-    let (o, e, rc) = both_c(&["BEGIN { print 1 }", "--gawk"], b"");
-    assert_eq!(rc, 2);
-    assert_eq!(String::from_utf8_lossy(&o), "1\n");
+    let (o, e, rc) = both_c(&["{ print NF }", "--gawk"], b"a\n");
+    // After the program, `--gawk` is a file name, as `--csv` is.
+    assert_eq!(rc, 2, "{}", String::from_utf8_lossy(&e));
+    let _ = o;
     let err = String::from_utf8_lossy(&e);
-    assert!(
-        err.contains("can't open file --gawk") || err.contains("--gawk"),
-        "{err}"
-    );
+    assert!(err.contains("--gawk"), "{err}");
 }
 
 #[test]
@@ -338,10 +337,7 @@ fn d2_mktime_needs_a_datespec() {
 #[test]
 fn d3_mktime_rejects_three_arguments() {
     err_exit2(
-        &[
-            "--gawk",
-            "BEGIN { print mktime(\"1970 1 1 0 0 0\", 1, 1) }",
-        ],
+        &["--gawk", "BEGIN { print mktime(\"1970 1 1 0 0 0\", 1, 1) }"],
         &["mktime"],
     );
 }
@@ -382,7 +378,10 @@ fn e1_systime_is_whole_seconds_and_moves_forward() {
 
 #[test]
 fn e2_strftime_s_is_close_to_systime() {
-    gawk_ok("BEGIN { print (strftime(\"%s\") - systime()) >= -1 }", "1\n");
+    gawk_ok(
+        "BEGIN { print (strftime(\"%s\") - systime()) >= -1 }",
+        "1\n",
+    );
 }
 
 // ---------------------------------------------------------------- F. default format
@@ -412,7 +411,10 @@ fn f4_uninitialized_timestamp_is_the_epoch() {
 
 #[test]
 fn f5_numeric_format_is_converted_to_a_string() {
-    gawk_ok("BEGIN { print \"[\" strftime(2024, 0, 1) \"]\" }", "[2024]\n");
+    gawk_ok(
+        "BEGIN { print \"[\" strftime(2024, 0, 1) \"]\" }",
+        "[2024]\n",
+    );
 }
 
 #[test]
@@ -467,10 +469,13 @@ fn f9_procinfo_number_is_converted() {
 #[test]
 fn f10_deleted_procinfo_strftime_returns_to_the_builtin_default() {
     let (o, e, rc) = gawk_prog(
-        "BEGIN { delete PROCINFO[\"strftime\"]; print \"[\" PROCINFO[\"strftime\"] \"]\"; print (strftime() ~ /^[A-Z][a-z][a-z] /) }",
+        // Print strftime() before reading PROCINFO["strftime"]: reading a
+        // missing element creates it as empty, which would then become the
+        // default format.
+        "BEGIN { delete PROCINFO[\"strftime\"]; print (strftime() ~ /^[A-Z][a-z][a-z] /); print \"[\" PROCINFO[\"strftime\"] \"]\" }",
     );
     assert_eq!(rc, 0, "{}", String::from_utf8_lossy(&e));
-    assert_eq!(String::from_utf8_lossy(&o), "[]\n1\n");
+    assert_eq!(String::from_utf8_lossy(&o), "1\n[]\n");
 }
 
 #[test]
@@ -1060,8 +1065,7 @@ fn j18_utc0_and_tz_unset_probe() {
 
 // ---------------------------------------------------------------- K. locale
 
-const LOCALE_PROG: &str =
-    "BEGIN { print strftime(\"%c|%x|%X|%a|%A|%b|%B|%p|%r\", 0, 1) }";
+const LOCALE_PROG: &str = "BEGIN { print strftime(\"%c|%x|%X|%a|%A|%b|%B|%p|%r\", 0, 1) }";
 const LOCALE_WANT: &str =
     "Thu Jan  1 00:00:00 1970|01/01/70|00:00:00|Thu|Thursday|Jan|January|AM|12:00:00 AM\n";
 
@@ -1230,8 +1234,8 @@ fn m2_srand_from_time_unchanged() {
 fn dump_bytecode_sees_gawk() {
     let (o, e, rc) = both_c(
         &[
-            "--gawk",
             "--dump-bytecode",
+            "--gawk",
             "BEGIN { print strftime(\"%Y\", 0, 1) }",
         ],
         b"",

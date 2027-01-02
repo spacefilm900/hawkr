@@ -14,6 +14,9 @@ project's earlier name, **hawk**. The project was renamed hawkr on
 - `--csv` reads CSV (comma-separated values) input, with quoted fields that
   can hold commas and line breaks, as gawk and onetrue awk do. `--csv-sep`
   does the same with another separator, such as `;` or a tab.
+- TODO(owner-wording): `--gawk` turns on gawk's `systime`, `mktime` and
+  `strftime`, and `PROCINFO["strftime"]`. Without `--gawk` those names stay
+  ordinary. Dates are formatted in English (C locale) for now.
 
 ## [1.5.0] - 2027-01-02
 

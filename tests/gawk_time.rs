@@ -1446,7 +1446,7 @@ fn mktime_london_historical_double_summer_and_wartime_standard() {
     gawk_ok_tz(
         "Europe/London",
         "BEGIN { print mktime(\"1941 7 1 12 0 0\"), strftime(\"%F %T %z %Z\", mktime(\"1941 7 1 12 0 0\")); print mktime(\"1942 1 1 12 0 0\"), strftime(\"%F %T %z %Z\", mktime(\"1942 1 1 12 0 0\")); for (d = -1; d <= 1; d++) { t = mktime(sprintf(\"1941 7 1 12 0 0 %d\", d)); print d, t, strftime(\"%F %T %z %Z\", t) } }",
-        "-899474400 1941-07-01 12:00:00 +0200 BDST\n-883573200 1942-01-01 12:00:00 +0100 BST\n-1 -899474400 1941-07-01 12:00:00 +0200 BDST\n0 -899467125 1941-07-01 14:01:15 +0200 BDST\n1 -899474400 1941-07-01 12:00:00 +0200 BDST\n",
+        "-899474400 1941-07-01 12:00:00 +0200 BDST\n-883573200 1942-01-01 12:00:00 +0100 BST\n-1 -899474400 1941-07-01 12:00:00 +0200 BDST\n0 -899467200 1941-07-01 14:00:00 +0200 BDST\n1 -899474400 1941-07-01 12:00:00 +0200 BDST\n",
     );
 }
 
@@ -1459,6 +1459,61 @@ fn mktime_london_posix_footer_after_the_last_transition() {
         "Europe/London",
         "BEGIN {\n  print mktime(\"2040 7 1 12 0 0\"), strftime(\"%F %T %z %Z\", mktime(\"2040 7 1 12 0 0\"))\n  print mktime(\"2040 1 1 12 0 0\"), strftime(\"%F %T %z %Z\", mktime(\"2040 1 1 12 0 0\"))\n  for (h = 0; h <= 2; h++) { t = mktime(sprintf(\"2040 3 25 %d 30 0\", h)); print h, t, strftime(\"%F %T %z %Z\", t) }\n  for (d = -1; d <= 1; d++) { t = mktime(sprintf(\"2040 10 28 1 30 0 %d\", d)); print d, t, strftime(\"%F %T %z %Z\", t) }\n}",
         "2224753200 2040-07-01 12:00:00 +0100 BST\n2209032000 2040-01-01 12:00:00 +0000 GMT\n0 2216248200 2040-03-25 00:30:00 +0000 GMT\n1 2216251800 2040-03-25 02:30:00 +0100 BST\n2 2216251800 2040-03-25 02:30:00 +0100 BST\n-1 2234997000 2040-10-28 01:30:00 +0100 BST\n0 2235000600 2040-10-28 01:30:00 +0000 GMT\n1 2234997000 2040-10-28 01:30:00 +0100 BST\n",
+    );
+}
+
+#[test]
+fn mktime_explicit_dst_london_double_summer_1941_1945() {
+    // gawk 5.2.1 / glibc: DST=0 during BDST uses GMT, two hours back.
+    gawk_ok_tz(
+        "Europe/London",
+        "BEGIN {\n  for (y = 1941; y <= 1945; y++) {\n    for (d = 0; d <= 1; d++) {\n      t = mktime(sprintf(\"%d 7 1 12 0 0 %d\", y, d))\n      print y, d, t, strftime(\"%F %T %z %Z\", t)\n    }\n  }\n}",
+        "1941 0 -899467200 1941-07-01 14:00:00 +0200 BDST\n1941 1 -899474400 1941-07-01 12:00:00 +0200 BDST\n1942 0 -867931200 1942-07-01 14:00:00 +0200 BDST\n1942 1 -867938400 1942-07-01 12:00:00 +0200 BDST\n1943 0 -836395200 1943-07-01 14:00:00 +0200 BDST\n1943 1 -836402400 1943-07-01 12:00:00 +0200 BDST\n1944 0 -804772800 1944-07-01 14:00:00 +0200 BDST\n1944 1 -804780000 1944-07-01 12:00:00 +0200 BDST\n1945 0 -773236800 1945-07-01 14:00:00 +0200 BDST\n1945 1 -773244000 1945-07-01 12:00:00 +0200 BDST\n",
+    );
+}
+
+#[test]
+fn mktime_explicit_dst_london_bst_all_year_1968_1971() {
+    // 1968-02-18 to 1968-10-27 was BST with the daylight flag set.
+    // From 1968-10-27 to 1971-10-31, BST was standard time (flag clear),
+    // so both DST=0 and DST=1 keep the +01 offset.
+    gawk_ok_tz(
+        "Europe/London",
+        "BEGIN {\n  split(\"1968 1 15 12 0 0|1968 6 1 12 0 0|1969 7 1 12 0 0|1970 1 1 0 0 0|1970 6 1 12 0 0|1971 1 1 12 0 0|1971 6 1 12 0 0|1971 10 31 12 0 0\", spec, \"|\")\n  for (i = 1; i <= 8; i++) {\n    for (d = 0; d <= 1; d++) {\n      t = mktime(spec[i] \" \" d)\n      print spec[i], d, t, strftime(\"%F %T %z %Z\", t)\n    }\n  }\n}",
+        "1968 1 15 12 0 0 0 -61905600 1968-01-15 12:00:00 +0000 GMT\n1968 1 15 12 0 0 1 -61909200 1968-01-15 11:00:00 +0000 GMT\n1968 6 1 12 0 0 0 -49982400 1968-06-01 13:00:00 +0100 BST\n1968 6 1 12 0 0 1 -49986000 1968-06-01 12:00:00 +0100 BST\n1969 7 1 12 0 0 0 -15858000 1969-07-01 12:00:00 +0100 BST\n1969 7 1 12 0 0 1 -15858000 1969-07-01 12:00:00 +0100 BST\n1970 1 1 0 0 0 0 -3600 1970-01-01 00:00:00 +0100 BST\n1970 1 1 0 0 0 1 -3600 1970-01-01 00:00:00 +0100 BST\n1970 6 1 12 0 0 0 13086000 1970-06-01 12:00:00 +0100 BST\n1970 6 1 12 0 0 1 13086000 1970-06-01 12:00:00 +0100 BST\n1971 1 1 12 0 0 0 31575600 1971-01-01 12:00:00 +0100 BST\n1971 1 1 12 0 0 1 31575600 1971-01-01 12:00:00 +0100 BST\n1971 6 1 12 0 0 0 44622000 1971-06-01 12:00:00 +0100 BST\n1971 6 1 12 0 0 1 44622000 1971-06-01 12:00:00 +0100 BST\n1971 10 31 12 0 0 0 57758400 1971-10-31 12:00:00 +0000 GMT\n1971 10 31 12 0 0 1 57754800 1971-10-31 11:00:00 +0000 GMT\n",
+    );
+}
+
+#[test]
+fn mktime_explicit_dst_new_york_1945_war_time() {
+    // 1945 New York stayed on Eastern War Time (-04, daylight flag set).
+    // DST=0 uses EST, one hour later on the clock.
+    gawk_ok_tz(
+        "America/New_York",
+        "BEGIN {\n  for (d = 0; d <= 1; d++) {\n    t = mktime(sprintf(\"1945 1 15 12 0 0 %d\", d)); print \"jan\", d, t, strftime(\"%F %T %z %Z\", t)\n    t = mktime(sprintf(\"1945 7 1 12 0 0 %d\", d)); print \"jul\", d, t, strftime(\"%F %T %z %Z\", t)\n  }\n  t = mktime(\"1945 9 30 12 0 0 0\"); print \"sep\", 0, t, strftime(\"%F %T %z %Z\", t)\n  t = mktime(\"1945 9 30 12 0 0 1\"); print \"sep\", 1, t, strftime(\"%F %T %z %Z\", t)\n}",
+        "jan 0 -787647600 1945-01-15 13:00:00 -0400 EWT\njul 0 -773218800 1945-07-01 13:00:00 -0400 EWT\njan 1 -787651200 1945-01-15 12:00:00 -0400 EWT\njul 1 -773222400 1945-07-01 12:00:00 -0400 EWT\nsep 0 -765356400 1945-09-30 12:00:00 -0500 EST\nsep 1 -765360000 1945-09-30 11:00:00 -0500 EST\n",
+    );
+}
+
+#[test]
+fn mktime_explicit_dst_london_before_1847_uses_lmt() {
+    // Before 1847-12-01 London used LMT (-00:01:15).  DST=0 keeps LMT.
+    // DST=1 has no daylight period nearby, so glibc subtracts one hour.
+    gawk_ok_tz(
+        "Europe/London",
+        "BEGIN {\n  for (d = 0; d <= 1; d++) {\n    t = mktime(sprintf(\"1840 1 1 12 0 0 %d\", d)); print 1840, d, t, strftime(\"%F %T %z %Z\", t)\n    t = mktime(sprintf(\"1846 6 1 12 0 0 %d\", d)); print 1846, d, t, strftime(\"%F %T %z %Z\", t)\n  }\n}",
+        "1840 0 -4102401525 1840-01-01 12:00:00 -0001 LMT\n1846 0 -3899966325 1846-06-01 12:00:00 -0001 LMT\n1840 1 -4102405125 1840-01-01 11:00:00 -0001 LMT\n1846 1 -3899969925 1846-06-01 11:00:00 -0001 LMT\n",
+    );
+}
+
+#[test]
+fn mktime_london_1941_explicit_standard_time_matches_gawk() {
+    // D10: odd mktime input follows gawk.  1941-07-01 noon in London was
+    // BDST, so DST=0 has no exact fit.  gawk/glibc use GMT, not LMT.
+    gawk_ok_tz(
+        "Europe/London",
+        "BEGIN { printf \"%d\\n\", mktime(\"1941 7 1 12 0 0 0\") }",
+        "-899467200\n",
     );
 }
 

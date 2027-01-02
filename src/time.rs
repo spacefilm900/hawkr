@@ -792,43 +792,81 @@ impl Zone {
             }
         }
         let fits: &[(i64, bool)] = if use_heap { &heap } else { &stack[..nf] };
-        if isdst > 0 {
-            if let Some(f) = fits.iter().find(|f| f.1) {
+        if isdst >= 0 {
+            let want_dst = isdst > 0;
+            if let Some(f) = fits.iter().find(|f| f.1 == want_dst) {
                 return Some(f.0);
             }
-            // Explicit daylight time: use that offset even if only the
-            // standard candidate round-trips, as glibc mktime does.
-            if let Some(&(off, _)) = cands.iter().find(|c| c.1) {
-                return Some(local - off);
-            }
-        } else if isdst == 0 {
-            if let Some(f) = fits.iter().find(|f| !f.1) {
-                return Some(f.0);
-            }
-            if let Some(&(off, _)) = cands.iter().find(|c| !c.1) {
-                return Some(local - off);
-            }
+            // No round-trip with the requested flag.  glibc then looks
+            // for a neighbouring time that does have that flag and
+            // applies that neighbour's offset.  The first non-DST entry
+            // in the zone table is the wrong choice: for Europe/London
+            // that entry is LMT, which had already ended in 1847.
+            let start = if let Some(f) = fits.first() {
+                f.0
+            } else {
+                self.gap_timestamp(local, cands)?
+            };
+            return self.offset_near(local, start, want_dst);
         }
         if fits.len() == 1 {
             return Some(fits[0].0);
         }
         if fits.is_empty() {
-            // Gap (clocks jumped forward): glibc reads the time with the
-            // offset in force before the gap, which moves it forward.
-            let earliest = cands.iter().map(|&(off, _)| local - off).min()?;
-            let i = self.trans.partition_point(|&x| x <= earliest);
-            // Use the state just before the gap, including a POSIX footer
-            // after the last stored transition.
-            let before = if i == 0 && !self.trans.is_empty() {
-                self.before.off
-            } else {
-                self.state_at(earliest.saturating_sub(1)).off
-            };
-            return Some(local - before);
+            return self.gap_timestamp(local, cands);
         }
         // Repeated hour, DST field negative: the earlier occurrence
         // (owner D13), which is the smaller timestamp.
         fits.iter().map(|f| f.0).min()
+    }
+
+    /// Gap (clocks jumped forward): glibc reads the time with the
+    /// offset in force before the gap, which moves it forward.
+    fn gap_timestamp(&self, local: i64, cands: &[(i64, bool)]) -> Option<i64> {
+        let earliest = cands.iter().map(|&(off, _)| local - off).min()?;
+        let i = self.trans.partition_point(|&x| x <= earliest);
+        // Use the state just before the gap, including a POSIX footer
+        // after the last stored transition.
+        let before = if i == 0 && !self.trans.is_empty() {
+            self.before.off
+        } else {
+            self.state_at(earliest.saturating_sub(1)).off
+        };
+        Some(local - before)
+    }
+
+    /// Apply an offset whose daylight flag matches `want_dst`, taken
+    /// from a time near `start`.  This is the glibc `mktime` heuristic:
+    /// probe both directions in steps of 601200 seconds, and if nothing
+    /// matches, assume a one-hour daylight difference.
+    fn offset_near(&self, local: i64, start: i64, want_dst: bool) -> Option<i64> {
+        const STRIDE: i64 = 601_200;
+        const DURATION_MAX: i64 = 457_243_209;
+        let bound = DURATION_MAX / 2 + STRIDE;
+        let mut delta = STRIDE;
+        while delta < bound {
+            for direction in [-1_i64, 1] {
+                let Some(ot) = start.checked_add(delta * direction) else {
+                    continue;
+                };
+                let s = self.state_at(ot);
+                if s.dst == want_dst
+                    && let Some(t) = local.checked_sub(s.off)
+                {
+                    return Some(t);
+                }
+            }
+            delta += STRIDE;
+        }
+        // No matching flag nearby: one hour, as glibc does for a zone
+        // that never used the requested flag (London before 1916).
+        let got_dst = self.state_at(start).dst;
+        let diff = match (want_dst, got_dst) {
+            (false, true) => 3600,
+            (true, false) => -3600,
+            _ => 0,
+        };
+        start.checked_add(diff)
     }
 }
 

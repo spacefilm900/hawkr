@@ -137,8 +137,18 @@ pub fn parse_located(source: &[u8]) -> Result<Program, LocatedError> {
 }
 
 pub fn parse_units_located(map: &SourceMap, stack_size: usize) -> Result<Program, LocatedError> {
+    parse_units_located_gawk(map, stack_size, false)
+}
+
+/// Like [`parse_units_located`], recognising `--gawk` builtins when `gawk`
+/// is true.
+pub fn parse_units_located_gawk(
+    map: &SourceMap,
+    stack_size: usize,
+    gawk: bool,
+) -> Result<Program, LocatedError> {
     let source = map.joined_text();
-    let mut tokens = match crate::lexer::tokenize_located_raw(&source) {
+    let mut tokens = match crate::lexer::tokenize_located_raw_gawk(&source, gawk) {
         Ok(t) => t,
         Err((error, mut span, raw_message)) => {
             span.unit = map.unit_for_joined_line(span.line);
@@ -153,6 +163,7 @@ pub fn parse_units_located(map: &SourceMap, stack_size: usize) -> Result<Program
         t.unit = map.unit_for_joined_line(t.line);
     }
     let mut parser = Parser::new(tokens);
+    parser.gawk = gawk;
     parser.stack_budget = match stack_size {
         0 => 2 << 20,
         n => n,
@@ -328,6 +339,10 @@ struct Parser {
     getline_spans: Vec<Option<Span>>,
     /// Span of the syntax-error site, filled in when an error is built.
     last_error_span: Option<Span>,
+    /// `--gawk`: time functions are builtins, and PROCINFO is special.
+    gawk: bool,
+    /// Parameter names of the function whose body is being parsed.
+    fn_params: Vec<String>,
 }
 
 /// The most `nested` levels allowed, whatever the stack size.  Each
@@ -371,7 +386,30 @@ impl Parser {
             redirect_spans: Vec::new(),
             getline_spans: Vec::new(),
             last_error_span: None,
+            gawk: false,
+            fn_params: Vec::new(),
         }
+    }
+
+    /// True when `name` is a parameter of the function being parsed, so a
+    /// `--gawk` builtin of that name is hidden (owner D3).
+    fn param_hides(&self, name: &str) -> bool {
+        self.fn_params.iter().any(|p| p == name)
+    }
+
+    /// A `--gawk` time name that a parameter is currently hiding.
+    fn shadowed_gawk_name(&self) -> Option<String> {
+        match self.tok() {
+            Tok::Builtin(b) if b.is_gawk_time() && self.param_hides(b.name()) => {
+                Some(b.name().to_string())
+            }
+            _ => None,
+        }
+    }
+
+    /// True when the token `ahead` places is a hidden gawk time name.
+    fn peek_shadowed_gawk(&self, ahead: usize) -> bool {
+        matches!(self.peek(ahead), Tok::Builtin(b) if b.is_gawk_time() && self.param_hides(b.name()))
     }
 
     /// Span of the current token.
@@ -581,6 +619,10 @@ impl Parser {
 
     /// Consume a NAME token, record the use, and return the name.
     fn expect_name_use(&mut self) -> Result<String, Error> {
+        if let Some(name) = self.shadowed_gawk_name() {
+            self.advance();
+            return Ok(name);
+        }
         let t = self.expect(&Tok::Name(String::new()))?;
         Ok(self.name_use(t))
     }
@@ -821,7 +863,7 @@ impl Parser {
             }
         };
         self.advance();
-        if SPECIAL_VARS.contains(&name.as_str()) {
+        if SPECIAL_VARS.contains(&name.as_str()) || (self.gawk && name == "PROCINFO") {
             self.last_error_span = Some(name_span);
             return Err(Error::syntax(
                 format!("{name} is a built-in variable, so it can't be a function name"),
@@ -851,11 +893,18 @@ impl Parser {
             loop {
                 let pline = self.line();
                 let pspan = self.span();
-                let Tok::Name(p) = self.tok().clone() else {
-                    let found = self.found_thing();
-                    return Err(
-                        self.error(&format!("expected a parameter name, but found {found}"))
-                    );
+                // Under `--gawk`, a parameter may be named systime, mktime
+                // or strftime (gawk allows that).  Those names lex as
+                // builtins, so accept the builtin token here too.
+                let p = match self.tok().clone() {
+                    Tok::Name(p) => p,
+                    Tok::Builtin(b) if b.is_gawk_time() => b.name().to_string(),
+                    _ => {
+                        let found = self.found_thing();
+                        return Err(
+                            self.error(&format!("expected a parameter name, but found {found}"))
+                        );
+                    }
                 };
                 self.advance();
                 self.param_spans.push((name.clone(), p.clone(), pspan));
@@ -863,7 +912,7 @@ impl Parser {
                     Some(format!(
                         "function {name} has a parameter also called {name}; rename the parameter"
                     ))
-                } else if SPECIAL_VARS.contains(&p.as_str()) {
+                } else if SPECIAL_VARS.contains(&p.as_str()) || (self.gawk && p == "PROCINFO") {
                     Some(format!(
                         "{p} is a built-in variable, so it can't be a parameter of function {name}"
                     ))
@@ -899,9 +948,12 @@ impl Parser {
         // `Option::replace` stores a new value and hands back the old one;
         // `std::mem::replace` does the same for any variable.
         let saved_fn = self.in_function.replace(name);
+        let saved_params =
+            std::mem::replace(&mut self.fn_params, prog.functions[index].params.clone());
         let saved_depth = std::mem::replace(&mut self.loop_depth, 0);
         let body = self.parse_block();
         self.in_function = saved_fn;
+        self.fn_params = saved_params;
         self.loop_depth = saved_depth;
         prog.functions[index].body = body?;
         Ok(())
@@ -1089,16 +1141,14 @@ impl Parser {
         self.expect(&Tok::LParen)?;
         // `for (name in array)`, recognised by looking 4 tokens ahead, since
         // a C-style loop such as `for (i = 0; ...)` also starts with a name.
-        if matches!(self.peek(0), Tok::Name(_))
+        if (matches!(self.peek(0), Tok::Name(_)) || self.peek_shadowed_gawk(0))
             && self.peek(1) == &Tok::In
-            && matches!(self.peek(2), Tok::Name(_))
+            && (matches!(self.peek(2), Tok::Name(_)) || self.peek_shadowed_gawk(2))
             && self.peek(3) == &Tok::RParen
         {
-            let t = self.advance();
-            let var = self.name_use(t);
+            let var = self.expect_name_use()?;
             self.advance();
-            let t = self.advance();
-            let array = self.name_use(t);
+            let array = self.expect_name_use()?;
             self.expect(&Tok::RParen)?;
             let body = Box::new(self.parse_loop_body()?);
             return Ok(self.note_stmt(span, Stmt::ForIn { var, array, body }));
@@ -1693,10 +1743,15 @@ impl Parser {
 
     /// The optional variable after `getline` (None if there is none).
     fn parse_optional_lvalue(&mut self) -> Result<Option<Expr>, Error> {
-        if self.at_kind(&Tok::Name(String::new())) {
+        if self.at_kind(&Tok::Name(String::new())) || self.shadowed_gawk_name().is_some() {
             let span = self.span();
-            let t = self.advance();
-            let name = self.name_use(t);
+            let name = if let Some(name) = self.shadowed_gawk_name() {
+                self.advance();
+                name
+            } else {
+                let t = self.advance();
+                self.name_use(t)
+            };
             if self.accept(&Tok::LBracket) {
                 let subs = self.parse_expr_list_in_brackets()?;
                 return Ok(Some(self.note_expr(span, Expr::Index(name, subs))));
@@ -1810,6 +1865,28 @@ impl Parser {
                 let args = self.parse_call_args(None)?;
                 self.calls.push((name.clone(), args.len(), span));
                 Ok(self.note_expr(span, Expr::UserCall(name, args)))
+            }
+            Tok::Builtin(b) if b.is_gawk_time() && self.param_hides(b.name()) => {
+                // The parameter hides the builtin: `systime` is a variable,
+                // and `systime()` is a call of whatever the parameter holds.
+                let span = self.span();
+                let name_col = self.tokens[self.pos].column;
+                self.advance();
+                let name = b.name().to_string();
+                // `systime(...)` is a call; `systime (...)` is the parameter
+                // joined to a parenthesised value, as for any other name.
+                let adjacent =
+                    self.at(&Tok::LParen) && self.span().column == name_col + name.len() as u32;
+                if adjacent {
+                    let args = self.parse_call_args(None)?;
+                    self.calls.push((name.clone(), args.len(), span));
+                    Ok(self.note_expr(span, Expr::UserCall(name, args)))
+                } else if self.accept(&Tok::LBracket) {
+                    let subs = self.parse_expr_list_in_brackets()?;
+                    Ok(self.note_expr(span, Expr::Index(name, subs)))
+                } else {
+                    Ok(self.note_expr(span, Expr::Var(name)))
+                }
             }
             Tok::Builtin(b) => self.parse_builtin(b),
             Tok::Getline => {

@@ -960,6 +960,48 @@ impl Vm {
                     };
                     self.stack.push(Value::Num(interp.vm_fflush(&name)?));
                 }
+                Op::Systime => {
+                    self.stack.push(Value::Num(interp.vm_systime()));
+                }
+                Op::Mktime { has_utc } => {
+                    let utc = if *has_utc {
+                        self.stack.pop().expect("mktime utc").to_bool()
+                    } else {
+                        false
+                    };
+                    let spec = self.stack.pop().expect("mktime spec");
+                    let spec = interp.vm_to_str(&spec);
+                    self.stack.push(Value::Num(interp.vm_mktime(&spec, utc)));
+                }
+                Op::Strftime { nargs, concat } => {
+                    let n = *nargs as usize;
+                    let mut args = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        args.push(self.stack.pop().expect("strftime arg"));
+                    }
+                    args.reverse();
+                    if *concat {
+                        let (v, fail) = interp.vm_strftime_concat(&args)?;
+                        self.stack.push(v);
+                        self.stack.push(Value::Num(if fail { 1.0 } else { 0.0 }));
+                    } else {
+                        self.stack.push(interp.vm_strftime(&args, false)?);
+                    }
+                }
+                Op::ConcatChain(n) => {
+                    let n = *n as usize;
+                    let mut parts = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        let fail = self.stack.pop().expect("concat mark").to_num() != 0.0;
+                        let v = self.stack.pop().expect("concat part");
+                        let s = interp.vm_to_str(&v);
+                        parts.push((s.to_vec(), fail));
+                    }
+                    parts.reverse();
+                    self.stack.push(Value::Str(Rc::from(
+                        crate::interp::Interp::join_concat_quirk(&parts),
+                    )));
+                }
                 Op::GsubRecord { regex } => {
                     let repl = self.stack.pop().expect("gsub replacement");
                     let re = self.regex(interp, compiled, *regex)?;

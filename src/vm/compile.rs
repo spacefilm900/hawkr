@@ -696,11 +696,42 @@ impl<'a> Compiler<'a> {
             } => self.incdec(*incr, *prefix, target)?,
             Expr::Call(b, args) => self.call(*b, args)?,
             Expr::Concat(l, r) => {
-                self.expr(l)?;
-                self.emit(Op::ToStr);
-                self.expr(r)?;
-                self.emit(Op::ToStr);
-                self.emit(Op::Concat);
+                let mut leaves = Vec::new();
+                Self::concat_leaves(l, &mut leaves);
+                Self::concat_leaves(r, &mut leaves);
+                if leaves.len() > u8::MAX as usize {
+                    return Err(Fallback::Limit);
+                }
+                let quirk = leaves
+                    .iter()
+                    .any(|e| matches!(e, Expr::Call(Builtin::Strftime, _)));
+                if quirk {
+                    for leaf in &leaves {
+                        if let Expr::Call(Builtin::Strftime, args) = leaf {
+                            for (i, a) in args.iter().enumerate() {
+                                self.expr(a)?;
+                                if i == 0 {
+                                    self.emit(Op::ToStr);
+                                }
+                            }
+                            self.emit(Op::Strftime {
+                                nargs: args.len() as u8,
+                                concat: true,
+                            });
+                        } else {
+                            self.expr(leaf)?;
+                            self.emit(Op::ToStr);
+                            self.emit(Op::ConstNum(0.0));
+                        }
+                    }
+                    self.emit(Op::ConcatChain(leaves.len() as u8));
+                } else {
+                    self.expr(l)?;
+                    self.emit(Op::ToStr);
+                    self.expr(r)?;
+                    self.emit(Op::ToStr);
+                    self.emit(Op::Concat);
+                }
             }
             Expr::Cond(test, yes, no) => {
                 self.expr(test)?;
@@ -1457,8 +1488,45 @@ impl<'a> Compiler<'a> {
                     self.emit(Op::Fflush { has_name: false });
                 }
             }
+            Builtin::Systime => {
+                self.emit(Op::Systime);
+            }
+            Builtin::Mktime => {
+                for (i, a) in args.iter().enumerate() {
+                    self.expr(a)?;
+                    // Convert the datespec now, before a later argument can
+                    // change CONVFMT.  The tree walker converts left to right.
+                    if i == 0 {
+                        self.emit(Op::ToStr);
+                    }
+                }
+                self.emit(Op::Mktime {
+                    has_utc: args.len() == 2,
+                });
+            }
+            Builtin::Strftime => {
+                for (i, a) in args.iter().enumerate() {
+                    self.expr(a)?;
+                    if i == 0 {
+                        self.emit(Op::ToStr);
+                    }
+                }
+                self.emit(Op::Strftime {
+                    nargs: args.len() as u8,
+                    concat: false,
+                });
+            }
         }
         Ok(())
+    }
+
+    fn concat_leaves<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
+        if let Expr::Concat(l, r) = e {
+            Self::concat_leaves(l, out);
+            Self::concat_leaves(r, out);
+        } else {
+            out.push(e);
+        }
     }
 
     fn regex_operand(&mut self, e: &Expr) -> Result<(), Fallback> {

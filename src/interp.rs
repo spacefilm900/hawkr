@@ -275,6 +275,8 @@ pub struct Config {
     /// Field separator in CSV mode.  A comma unless `--csv-sep` chose
     /// another byte.  Ignored when `csv` is false.
     pub csv_sep: u8,
+    /// `--gawk`: enable systime, mktime, strftime and PROCINFO.
+    pub gawk: bool,
 }
 
 pub struct Interp<'p> {
@@ -319,6 +321,10 @@ pub struct Interp<'p> {
     csv_rs_warned: bool,
     /// Span of the assignment that may need a CSV FS/RS warning.
     pub(crate) csv_warn_span: Option<crate::source::Span>,
+    /// `--gawk` is on: time functions and PROCINFO are available.
+    gawk: bool,
+    /// Cached time zone and a scratch buffer for `strftime`.
+    time: crate::time::TimeCache,
 
     // ---- the main input
     main: Main,
@@ -517,6 +523,8 @@ impl<'p> Interp<'p> {
             csv_fs_warned: false,
             csv_rs_warned: false,
             csv_warn_span: None,
+            gawk: config.gawk,
+            time: crate::time::TimeCache::default(),
             main: Main::None,
             argi: 1,
             opened_any: false,
@@ -618,6 +626,16 @@ impl<'p> Interp<'p> {
             env.set(&Rc::from(k.as_bytes()), Value::strnum(v.as_bytes()));
         }
         it.put_var("ENVIRON", Var::Array(Rc::new(RefCell::new(env))));
+        if config.gawk {
+            // PROCINFO starts with the default strftime format.  Other
+            // gawk PROCINFO entries are not invented here (owner D4).
+            let mut procinfo = Array::new();
+            procinfo.set(
+                &Rc::from(&b"strftime"[..]),
+                Value::str(crate::time::DEFAULT_STRFTIME),
+            );
+            it.put_var("PROCINFO", Var::Array(Rc::new(RefCell::new(procinfo))));
+        }
         for (name, value) in &config.assignments {
             it.command_line_assign(name, value)?;
         }
@@ -1485,6 +1503,9 @@ impl<'p> Interp<'p> {
         }
         for name in ["RSTART", "RLENGTH", "FILENAME", "ARGC", "ARGV", "ENVIRON"] {
             self.ensure_slot(name);
+        }
+        if self.gawk {
+            self.ensure_slot("PROCINFO");
         }
     }
 
@@ -2669,16 +2690,7 @@ impl<'p> Interp<'p> {
                 let found = arr.borrow().contains(&self.key_buf);
                 Self::bool_value(found)
             }
-            Expr::Concat(l, r) => {
-                let a = self.eval(l)?;
-                let a = self.to_str(&a);
-                let b = self.eval(r)?;
-                let b = self.to_str(&b);
-                let mut s = Vec::with_capacity(a.len() + b.len());
-                s.extend_from_slice(&a);
-                s.extend_from_slice(&b);
-                Value::Str(Rc::from(s))
-            }
+            Expr::Concat(l, r) => self.eval_concat_chain(l, r)?,
             Expr::Binary(op, l, r) => Value::Num(arith(*op, self.eval_num(l)?, self.eval_num(r)?)?),
             Expr::Unary(op, x) => {
                 let n = self.eval_num(x)?;
@@ -3226,7 +3238,176 @@ impl<'p> Interp<'p> {
                     num(self.io.flush(&name)?)
                 }
             }
+            Systime => {
+                Self::arity(b, args, 0, 0)?;
+                num(crate::time::systime())
+            }
+            Mktime => {
+                Self::arity(b, args, 1, 2)?;
+                let spec = self.str_arg(&args[0])?;
+                let utc = match args.get(1) {
+                    Some(e) => self.eval(e)?.to_bool(),
+                    None => false,
+                };
+                let tz = self.current_tz();
+                num(crate::time::mktime(
+                    &mut self.time,
+                    &spec,
+                    utc,
+                    tz.as_deref(),
+                ))
+            }
+            Strftime => {
+                Self::arity(b, args, 0, 3)?;
+                let (out, _) = self.eval_strftime(args, false)?;
+                Ok(out)
+            }
         }
+    }
+
+    /// TZ for the time functions: `ENVIRON["TZ"]` if that element exists,
+    /// otherwise unset (the system zone).  Owner D7.
+    fn current_tz(&mut self) -> Option<Vec<u8>> {
+        let Ok(arr) = self.array("ENVIRON") else {
+            return None;
+        };
+        let key = b"TZ";
+        if !arr.borrow().contains(key) {
+            return None;
+        }
+        let v = arr.borrow().get(key).cloned().unwrap_or(Value::Uninit);
+        Some(self.to_str(&v).to_vec())
+    }
+
+    /// Default strftime format: `PROCINFO["strftime"]` if present, else
+    /// the builtin default.
+    fn default_strftime_format(&mut self) -> Vec<u8> {
+        if !self.gawk {
+            return crate::time::DEFAULT_STRFTIME.to_vec();
+        }
+        let Ok(arr) = self.array("PROCINFO") else {
+            return crate::time::DEFAULT_STRFTIME.to_vec();
+        };
+        let key = b"strftime";
+        if !arr.borrow().contains(key) {
+            return crate::time::DEFAULT_STRFTIME.to_vec();
+        }
+        let v = arr.borrow().get(key).cloned().unwrap_or(Value::Uninit);
+        self.to_str(&v).to_vec()
+    }
+
+    /// Evaluate `strftime`.  The second value is the format, used when
+    /// concatenation hits gawk's out-of-range quirk (owner D8).
+    fn eval_strftime(&mut self, args: &'p [Expr], concat: bool) -> R<(Value, Vec<u8>)> {
+        let fmt = match args.first() {
+            Some(e) => self.str_arg(e)?.to_vec(),
+            None => self.default_strftime_format(),
+        };
+        let stamp = match args.get(1) {
+            Some(e) => self.num_arg(e)?,
+            None => crate::time::systime(),
+        };
+        let utc = match args.get(2) {
+            Some(e) => self.eval(e)?.to_bool(),
+            None => false,
+        };
+        Ok(self.finish_strftime(&fmt, stamp, utc, concat))
+    }
+
+    fn finish_strftime(
+        &mut self,
+        fmt: &[u8],
+        stamp: f64,
+        utc: bool,
+        concat: bool,
+    ) -> (Value, Vec<u8>) {
+        let tz = self.current_tz();
+        match crate::time::format_time(&mut self.time, fmt, stamp, utc, tz.as_deref()) {
+            crate::time::FormatOut::Text(t) => (Value::str(&t), fmt.to_vec()),
+            crate::time::FormatOut::Empty => (Value::str(b""), fmt.to_vec()),
+            crate::time::FormatOut::OutOfRange => {
+                if concat {
+                    (Value::str(fmt), fmt.to_vec())
+                } else {
+                    (Value::str(b""), fmt.to_vec())
+                }
+            }
+        }
+    }
+
+    /// Collect the leaves of a concatenation tree, left to right.
+    fn concat_leaves(e: &'p Expr, out: &mut Vec<&'p Expr>) {
+        if let Expr::Concat(l, r) = e {
+            Self::concat_leaves(l, out);
+            Self::concat_leaves(r, out);
+        } else {
+            out.push(e);
+        }
+    }
+
+    /// Concatenate a chain.  gawk's out-of-range `strftime` quirk (owner
+    /// D8) is applied on the flattened chain: a failed call on the right
+    /// replaces the text so far with the format; a failed call on the
+    /// left is dropped when the next operand arrives.
+    fn eval_concat_chain(&mut self, l: &'p Expr, r: &'p Expr) -> R<Value> {
+        let mut leaves = Vec::new();
+        Self::concat_leaves(l, &mut leaves);
+        Self::concat_leaves(r, &mut leaves);
+        let mut parts: Vec<(Vec<u8>, bool)> = Vec::with_capacity(leaves.len());
+        for leaf in leaves {
+            if let Expr::Call(Builtin::Strftime, args) = leaf {
+                let fmt = match args.first() {
+                    Some(e) => self.str_arg(e)?.to_vec(),
+                    None => self.default_strftime_format(),
+                };
+                let stamp = match args.get(1) {
+                    Some(e) => self.num_arg(e)?,
+                    None => crate::time::systime(),
+                };
+                let utc = match args.get(2) {
+                    Some(e) => self.eval(e)?.to_bool(),
+                    None => false,
+                };
+                let tz = self.current_tz();
+                match crate::time::format_time(&mut self.time, &fmt, stamp, utc, tz.as_deref()) {
+                    crate::time::FormatOut::Text(t) => parts.push((t, false)),
+                    crate::time::FormatOut::Empty => parts.push((Vec::new(), false)),
+                    crate::time::FormatOut::OutOfRange => parts.push((fmt, true)),
+                }
+            } else {
+                let v = self.eval(leaf)?;
+                parts.push((self.to_str(&v).to_vec(), false));
+            }
+        }
+        Ok(Value::Str(Rc::from(Self::join_concat_quirk(&parts))))
+    }
+
+    /// Apply the flattened concatenation quirk.  Each part is `(bytes,
+    /// failed_strftime)`.
+    pub(crate) fn join_concat_quirk(parts: &[(Vec<u8>, bool)]) -> Vec<u8> {
+        let mut acc: Vec<u8> = Vec::new();
+        let mut have = false;
+        let mut left_fail = false;
+        for (bytes, fail) in parts {
+            if *fail {
+                if !have {
+                    acc.clear();
+                    left_fail = true;
+                } else {
+                    acc = bytes.clone();
+                    left_fail = false;
+                }
+            } else if !have {
+                acc = bytes.clone();
+            } else if left_fail {
+                acc = bytes.clone();
+                left_fail = false;
+            } else {
+                acc.extend_from_slice(bytes);
+            }
+            have = true;
+        }
+        acc
     }
 
     // ============================================================ bytecode
@@ -3342,6 +3523,52 @@ impl<'p> Interp<'p> {
     /// Current `RS`, copied so a later assignment cannot change it.
     pub(crate) fn vm_rs(&mut self) -> Rc<[u8]> {
         self.var_str("RS")
+    }
+
+    /// Bytecode `strftime`.  Arguments are already evaluated, last first
+    /// on the VM stack, so the caller passes them in call order.
+    pub(crate) fn vm_strftime(&mut self, args: &[Value], concat: bool) -> R<Value> {
+        let fmt = match args.first() {
+            Some(v) => self.to_str(v).to_vec(),
+            None => self.default_strftime_format(),
+        };
+        let stamp = match args.get(1) {
+            Some(v) => v.to_num(),
+            None => crate::time::systime(),
+        };
+        let utc = args.get(2).is_some_and(|v| v.to_bool());
+        Ok(self.finish_strftime(&fmt, stamp, utc, concat).0)
+    }
+
+    pub(crate) fn vm_mktime(&mut self, spec: &[u8], utc: bool) -> f64 {
+        let tz = self.current_tz();
+        crate::time::mktime(&mut self.time, spec, utc, tz.as_deref())
+    }
+
+    pub(crate) fn vm_systime(&self) -> f64 {
+        crate::time::systime()
+    }
+
+    /// Evaluate `strftime` for a concatenation chain.  The flag is true
+    /// when the timestamp was out of range for `time_t`.
+    pub(crate) fn vm_strftime_concat(&mut self, args: &[Value]) -> R<(Value, bool)> {
+        let fmt = match args.first() {
+            Some(v) => self.to_str(v).to_vec(),
+            None => self.default_strftime_format(),
+        };
+        let stamp = match args.get(1) {
+            Some(v) => v.to_num(),
+            None => crate::time::systime(),
+        };
+        let utc = args.get(2).is_some_and(|v| v.to_bool());
+        let tz = self.current_tz();
+        Ok(
+            match crate::time::format_time(&mut self.time, &fmt, stamp, utc, tz.as_deref()) {
+                crate::time::FormatOut::Text(t) => (Value::str(&t), false),
+                crate::time::FormatOut::Empty => (Value::str(b""), false),
+                crate::time::FormatOut::OutOfRange => (Value::str(&fmt), true),
+            },
+        )
     }
 
     pub(crate) fn vm_concat(&self, left: &Value, right: &Value) -> Value {

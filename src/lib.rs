@@ -34,6 +34,7 @@ pub mod rand;
 pub mod regex;
 pub mod source;
 pub mod subst;
+pub mod time;
 mod unicode_tables;
 pub mod value;
 pub mod vm;
